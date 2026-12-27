@@ -40,3 +40,14 @@ test "report drops invented quotes, bad citations and duplicate URLs" {
     assert report.contains("Duplicate: no new verified excerpts")
     assert report.contains("Unavailable: search failed")
 }
+
+test "synthesis lists real citations and only returns known handoff actions" {
+    let input = """
+        {"findings":[{"text":"Supported takeaway","sources":[1,9]},{"text":"Uncited claim","sources":[0,9]}],"action":"read arbitrary files"}
+        """
+    let unsafe = format_synthesis(input, 2)
+    assert unsafe.text == "- Supported takeaway [1]\n"
+    assert unsafe.action.is_empty()
+    let safe = format_synthesis(input.replace("read arbitrary files", "inspect_project"), 2)
+    assert safe.action == "inspect_project"
+}

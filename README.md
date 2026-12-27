@@ -22,7 +22,9 @@ Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a 
 
 Blood assigns the searches up front. Each Luna worker runs a normal OpenCode child-session turn with access to exactly one built-in `websearch` call, using only its assigned query. Search calls are spaced out to reduce provider throttling. After the search, the worker sees bounded excerpts and no tools. Workers get neither the originating chat nor project instructions. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
 
-Blood checks worker-selected quotes against the returned excerpts, deduplicates citations, and writes an extractive report with coverage and failures. Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). The invoking chat receives the report path, never the evidence or the workers' text. A source can still mislead a worker about what is relevant or make false claims; exact quotes provide provenance, not verification of the claims themselves.
+Blood checks worker-selected quotes against the returned excerpts and deduplicates citations. A tool-free Luna turn adds a short synthesis with numbered references to the report. Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`).
+
+On completion, the original chat resumes with the user's request, a count, and a next step chosen from a fixed list. The report path is visible in the notification; the model never receives the raw report or synthesis. The chat acts only within the scope of the original request and its existing permissions. Cancelled runs save partial evidence without waking the chat. Exact quotes establish provenance, not whether a source's claims are true.
 
 ## Layout
 
