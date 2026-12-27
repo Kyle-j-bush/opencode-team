@@ -137,7 +137,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
       sessionID,
       text: followup ? `${text}\n\n${followup}` : text,
       description: report ? `${text} Report: ${report}` : text,
-      delivery: followup ? "queue" : "steer",
+      // Deliver both receipts together so the start notice does not get its own reply.
+      delivery: "steer",
       resume: followup !== undefined,
     })
   }
