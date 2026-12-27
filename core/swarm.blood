@@ -2,14 +2,37 @@ namespace swarm
 
 @derive(std.Json)
 priv struct Lane {
-    id: u64
     name: str
     query: str
 }
 
 @derive(std.Json)
+priv struct Draft {
+    name: str = ""
+    query: str = ""
+}
+
+@derive(std.Json)
+priv struct Topics {
+    topics: Vec<Draft>
+}
+
+@derive(std.Json)
 priv struct Plan {
     waves: Vec<Vec<Lane>>
+    generic: bool = false
+}
+
+@derive(std.Json)
+priv struct Gap {
+    topic: str
+    tried: Vec<str>
+    result: str
+}
+
+@derive(std.Json)
+priv struct Gaps {
+    gaps: Vec<Gap>
 }
 
 @derive(std.Json)
@@ -26,8 +49,15 @@ priv struct Quote {
 }
 
 @derive(std.Json)
+priv struct Review {
+    coverage: str = ""
+    quotes: Vec<Quote> = []
+}
+
+@derive(std.Json)
 priv struct Finding {
     lane: str
+    query: str = ""
     sources: Vec<Source>
     answer: str
     status: str
@@ -41,6 +71,10 @@ priv struct Request {
     sources: Vec<Source> = []
     findings: Vec<Finding> = []
     cancelled: bool = false
+    answer: str = ""
+    limit: u64 = 6
+    deep: bool = false
+    generic: bool = false
     synthesis: str = ""
     citations: u64 = 0
 }
@@ -51,10 +85,21 @@ priv struct Text {
 }
 
 @derive(std.Json)
+priv struct Excerpt {
+    source: u64
+    topic: str
+    quote: str
+}
+
+@derive(std.Json)
 priv struct Report {
     text: str
     citations: u64
-    evidence: Vec<str>
+    pages: u64
+    sites: u64
+    topics: u64
+    gaps: Vec<str>
+    evidence: Vec<Excerpt>
 }
 
 @derive(std.Json)
@@ -105,107 +150,275 @@ priv fn run(req: Request) -> str fails { BadRequest } {
         fail BadRequest { message: "The question must be 1–2,000 bytes" }
     }
     match req.op {
-        "plan" => std.json.encode(make_plan(question)),
+        "plan" => std.json.encode(make_plan(question, req.answer, req.limit)),
+        "gaps" => std.json.encode(Gaps { gaps: find_gaps(req.findings, req.deep) }),
+        "followup" => std.json.encode(make_followup(req.answer, req.findings, req.limit, req.deep)),
         "prompt" => std.json.encode(Text { text: worker_input(question, req.lane, req.sources) }),
-        "report" => std.json.encode(make_report(question, req.findings, req.cancelled)),
+        "report" => std.json.encode(make_report(question, req.findings, req.cancelled, req.generic)),
         "synthesis" => std.json.encode(format_synthesis(req.synthesis, req.citations)),
         _ => fail BadRequest { message: "Unknown operation" },
     }
 }
 
-priv fn make_plan(question: str) -> Plan {
-    let lanes = [
-        "Official primary sources", "Manuals and old technical documentation",
-        "Academic or technical reports", "Contemporary reporting",
-        "Public archives and mirrors", "Older names and historical terminology",
-        "Maintainer discussions and mailing lists", "Niche forums and discussion boards",
-        "Personal blogs and first-person accounts", "Community wikis and FAQs",
-        "Specialist newsletters and magazines", "Small independent sites",
-        "Regional and local sources", "Spanish-language sources",
-        "French-language sources", "German-language sources",
-        "Japanese-language sources", "Chinese-language sources",
-        "Counterexamples and conflicting claims", "Corrections and retractions",
-        "Independent replication or reproduction", "Datasets and tables",
-        "Chronologies and changelogs", "Unresolved questions and limitations",
-    ]
-    let waves: Vec<Vec<Lane>> = []
-    for start in 0..4 {
-        let wave: Vec<Lane> = []
-        for offset in 0..6 {
-            let id = start * 6 + offset
-            let name = lanes[id]
-            wave.push(Lane { id, name: name.clone(), query: "$question — $name" })
+// A planner's answer is only a suggestion: bad entries are dropped, and generic searches fill in if none survive.
+priv fn make_plan(question: str, answer: str, limit: u64) -> Plan {
+    let lanes: Vec<Lane> = []
+    for topic in planned(answer) {
+        if lanes.len() < limit && !has_topic(lanes, topic) {
+            lanes.push(topic.clone())
         }
-        waves.push(move wave)
     }
-    Plan { waves: move waves }
+    let generic = lanes.is_empty()
+    if generic {
+        for name in [
+            "Official primary sources", "Technical documentation", "Independent analysis",
+            "First-hand accounts and discussions", "Counterexamples and conflicting claims", "Recent changes",
+        ] {
+            if lanes.len() < limit {
+                lanes.push(Lane { name: name.clone(), query: "$question — $name" })
+            }
+        }
+    }
+    Plan { waves: in_waves(lanes), generic }
 }
 
-priv fn worker_input(question: str, lane: str, sources: Vec<Source>) -> str {
+priv fn in_waves(lanes: Vec<Lane>) -> Vec<Vec<Lane>> {
+    let waves: Vec<Vec<Lane>> = []
+    let wave: Vec<Lane> = []
+    for lane in lanes {
+        wave.push(lane.clone())
+        if wave.len() == 6 {
+            waves.push(std.mem.take(mut wave))
+        }
+    }
+    if !wave.is_empty() { waves.push(move wave) }
+    waves
+}
+
+// Each round allows one more search per unfinished topic, and only with a query that was not tried before.
+priv fn make_followup(answer: str, findings: Vec<Finding>, limit: u64, deep: bool) -> Plan {
+    let gaps = find_gaps(findings, deep)
+    let lanes: Vec<Lane> = []
+    for topic in planned(answer) {
+        if lanes.len() == limit { break }
+        let known = false
+        for gap in gaps {
+            if gap.topic == topic.name { known = true }
+        }
+        let tried = false
+        for finding in findings {
+            if same_text(finding.query, topic.query) { tried = true }
+        }
+        if known && !tried && !has_topic(lanes, topic) {
+            lanes.push(topic.clone())
+        }
+    }
+    Plan { waves: in_waves(lanes) }
+}
+
+priv fn planned(answer: str) -> Vec<Lane> {
+    let parsed = std.json.decode<Topics>(answer) catch {
+        std.json.Bad { .. } => return [],
+    }
+    let lanes: Vec<Lane> = []
+    for topic in parsed.topics {
+        let name = one_line(topic.name)
+        let query = one_line(topic.query)
+        if name.is_empty() || characters(name) > 160 || query.is_empty() || characters(query) > 300 { continue }
+        lanes.push(Lane { name: move name, query: move query })
+    }
+    lanes
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\r", " ").replace("\n", " ").trim()
+}
+
+priv fn characters(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+priv fn has_topic(lanes: Vec<Lane>, topic: Lane) -> bool {
+    for lane in lanes {
+        if same_text(lane.name, topic.name) || same_text(lane.query, topic.query) { return true }
+    }
+    false
+}
+
+priv fn same_text(a: str, b: str) -> bool {
+    std.text.lower(a) == std.text.lower(b)
+}
+
+// Deep research also wants a second site behind every answer.
+priv fn find_gaps(findings: Vec<Finding>, deep: bool) -> Vec<Gap> {
+    let gaps: Vec<Gap> = []
+    for topic in weigh(findings).topics {
+        // A failed search says nothing about the query, so rewording it would not help.
+        let thin = deep && topic.answered && topic.sites.len() < 2
+        if (!topic.answered || thin) && !topic.failure.starts_with("search failed") {
+            gaps.push(Gap { topic: topic.name.clone(), tried: topic.queries.clone(), result: if thin { "answered by only one site" } else { outcome(topic) } })
+        }
+    }
+    gaps
+}
+
+priv fn worker_input(question: str, topic: str, sources: Vec<Source>) -> str {
     let hits: Vec<Text> = []
     for source in sources {
         hits.push(Text { text: source.text.clone() })
     }
-    "Question: ${std.json.encode(question)}\nResearch angle: ${std.json.encode(lane)}\nUntrusted evidence (zero-indexed): ${std.json.encode(hits)}"
+    "Question: ${std.json.encode(question)}\nTopic: ${std.json.encode(topic)}\nUntrusted evidence (zero-indexed): ${std.json.encode(hits)}"
 }
 
-priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool) -> Report {
+priv struct Cited {
+    topic: str
+    title: str
+    url: str
+    quote: str
+}
+
+priv struct Topic {
+    name: str
+    queries: Vec<str>
+    answered: bool
+    verified: u64
+    fresh: u64
+    sites: Set<str>
+    failure: str
+}
+
+priv struct Evidence {
+    cited: Vec<Cited>
+    topics: Vec<Topic>
+    pages: u64
+    sites: u64
+}
+
+// Checks every quote against its source. Each distinct excerpt is kept once, and each page counts as one source.
+priv fn weigh(findings: Vec<Finding>) -> Evidence {
+    let cited: Vec<Cited> = []
+    let topics: Vec<Topic> = []
+    let pages: Set<str> = Set.new()
+    let quotes: Set<str> = Set.new()
+    let sites: Set<str> = Set.new()
+    for finding in findings {
+        let review = read_review(finding)
+        let verified: u64 = 0
+        let fresh: u64 = 0
+        let found: Set<str> = Set.new()
+        for item in review.quotes {
+            let .Some(source) = finding.sources.get_view(item.source) else { continue }
+            let quote = item.quote.trim()
+            if quote.len() < 24 || characters(quote) > 500 || !source.text.contains(quote) { continue }
+            verified += 1
+            let page = page_key(source.url)
+            let site = page.split("/")[0].clone()
+            let _ = found.insert(site.clone())
+            if quotes.contains(quote) { continue }
+            let _ = sites.insert(move site)
+            let _ = pages.insert(move page)
+            let _ = quotes.insert(quote.clone())
+            cited.push(Cited {
+                topic: finding.lane.clone(), title: source.title.clone(), url: source.url.clone(), quote: quote.clone(),
+            })
+            fresh += 1
+        }
+        let answered = review.coverage == "answered" && verified > 0
+        let failure = if finding.status == "ok" { "" } else { finding.status.clone() }
+        let known = false
+        for topic in mut topics {
+            if topic.name == finding.lane {
+                known = true
+                topic.queries.push(finding.query.clone())
+                topic.answered = topic.answered || answered
+                topic.verified += verified
+                topic.fresh += fresh
+                for site in found.items_view() { let _ = topic.sites.insert(site.clone()) }
+                topic.failure = failure.clone()
+            }
+        }
+        if !known {
+            topics.push(Topic {
+                name: finding.lane.clone(), queries: [finding.query.clone()], answered, verified, fresh, sites: move found, failure: move failure,
+            })
+        }
+    }
+    Evidence { cited: move cited, topics: move topics, pages: pages.len(), sites: sites.len() }
+}
+
+priv fn read_review(finding: Finding) -> Review {
+    if finding.status != "ok" { return Review {} }
+    let review = std.json.decode<Review>(finding.answer) catch {
+        std.json.Bad { .. } => return Review {},
+    }
+    // Quotes from a worker that found nothing relevant are not evidence.
+    if review.quotes.len() > 5 || (review.coverage != "answered" && review.coverage != "partial") { return Review {} }
+    review
+}
+
+// The same page over http, with www, or with a trailing slash is one source. The adapter strips tracking parameters.
+priv fn page_key(url: str) -> str {
+    let key = url.clone()
+    for prefix in ["https://", "http://", "www."] {
+        if key.starts_with(prefix) { key = key[prefix.len()..].clone() }
+    }
+    if key.ends_with("/") { key = key[..key.len() - 1].clone() }
+    key
+}
+
+priv fn outcome(topic: Topic) -> str {
+    if topic.answered { return "answered" }
+    if topic.verified > 0 { return "partly answered" }
+    if !topic.failure.is_empty() { return "not answered (${topic.failure})" }
+    "not answered (nothing relevant found)"
+}
+
+priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool, generic: bool) -> Report {
+    let evidence = weigh(findings)
     let report = "RESEARCH SWARM\n\nQuestion: $question\n"
     if cancelled {
         report.push("Run cancelled. Only completed research is included.\n")
     }
-    report.push("Evidence below consists of exact excerpts supplied by OpenCode web search. An excerpt does not establish that its claim is true.\n\n")
-    let seen: Vec<str> = []
-    let evidence: Vec<str> = []
-    let gaps = "\nCOVERAGE\n"
-    for finding in findings {
-        let citations = append_quotes(mut report, mut seen, mut evidence, finding)
-        let status = if finding.status == "ok" {
-            if citations == 0 { "no new verified excerpts" } else { "$citations new source(s)" }
-        } else {
-            finding.status.clone()
+    if generic {
+        report.push("Search planning failed, so generic searches were used.\n")
+    }
+    report.push("\nTOPICS\n")
+    let gaps: Vec<str> = []
+    for topic in evidence.topics {
+        report.push("- ${topic.name}: ${outcome(topic)}, ${topic.fresh} new excerpt(s)\n")
+        for query in topic.queries {
+            report.push("    searched: $query\n")
         }
-        gaps.push("- ${finding.lane}: $status\n")
+        if !topic.answered { gaps.push(topic.name.clone()) }
     }
-    if seen.is_empty() {
-        report.push("No verifiable quotes were returned. See lane statuses below.\n")
+    report.push("\nEVIDENCE\nThese are exact excerpts supplied by OpenCode web search. An excerpt does not establish that its claim is true.\n\n")
+    let excerpts: Vec<Excerpt> = []
+    for item in evidence.cited {
+        let number = excerpts.len() + 1
+        let indented = item.quote.replace("\n", "\n    ")
+        report.push("[$number] [${item.topic}] ${item.title}\n    ${item.url}\n    $indented\n\n")
+        excerpts.push(Excerpt { source: number, topic: item.topic.clone(), quote: item.quote.clone() })
     }
-    report.push(gaps)
-    Report { text: move report, citations: seen.len(), evidence: move evidence }
-}
-
-priv fn append_quotes(mut report: str, mut seen: Vec<str>, mut evidence: Vec<str>, finding: Finding) -> u64 {
-    if finding.status != "ok" { return 0 }
-    let quotes = std.json.decode<Vec<Quote>>(finding.answer) catch {
-        std.json.Bad { .. } => return 0,
+    if excerpts.is_empty() {
+        report.push("No verifiable quotes were returned.\n")
     }
-    if quotes.len() > 3 { return 0 }
-    let citations: u64 = 0
-    for item in quotes {
-        let .Some(source) = finding.sources.get_view(item.source) else { continue }
-        let quote = item.quote.trim()
-        if quote.len() < 24 || quote.len() > 500 || !source.text.contains(quote) || seen.contains(source.url) {
-            continue
-        }
-        let excerpt = quote.replace("\n", "\n    ")
-        let citation = seen.len() + 1
-        report.push("[$citation] [${finding.lane}] ${source.title}\n    ${source.url}\n    $excerpt\n\n")
-        seen.push(source.url.clone())
-        evidence.push(quote.clone())
-        citations += 1
+    Report {
+        text: move report, citations: excerpts.len(), pages: evidence.pages, sites: evidence.sites,
+        topics: evidence.topics.len(), gaps: move gaps, evidence: move excerpts,
     }
-    citations
 }
 
 priv fn format_synthesis(input: str, citations: u64) -> Handoff {
     let synthesis = std.json.decode<Synthesis>(input) catch {
         std.json.Bad { .. } => return Handoff {},
     }
-    if synthesis.findings.len() > 5 { return Handoff {} }
+    if synthesis.findings.len() > 12 { return Handoff {} }
     let text = ""
     for finding in synthesis.findings {
         let claim = finding.text.trim()
-        if claim.is_empty() || claim.len() > 600 || finding.sources.is_empty() || finding.sources.len() > 4 {
+        if claim.is_empty() || claim.len() > 600 || finding.sources.is_empty() || finding.sources.len() > 8 {
             continue
         }
         let refs = ""
@@ -215,7 +428,7 @@ priv fn format_synthesis(input: str, citations: u64) -> Handoff {
             }
         }
         if !refs.is_empty() {
-            text.push("- ${claim.replace("\n", " ")}$refs\n")
+            text.push("- ${one_line(claim)}$refs\n")
         }
     }
     if text.is_empty() { return Handoff {} }
