@@ -3,7 +3,7 @@ import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { blood, clean, collect, sourcesFrom, type Lane } from "./swarm-core.ts"
+import { blood, clean, collect, sourcesFrom, type Lane, type Source } from "./swarm-core.ts"
 
 const ROOT = "research-swarm-coordinator"
 const WORKER = "research-swarm-luna"
@@ -17,10 +17,17 @@ const workerSystem = [
   "Prefer evidence that directly answers the question or challenges a claim. Return [] if nothing qualifies.",
 ].join(" ")
 
+type Worker = { question: string; lane: Lane; attempted: boolean; sources: Source[]; error?: string }
+
+function failureStatus(stage: string, error: { message: string; status?: number }) {
+  const http = error.status ?? Number(error.message.match(/\b(?:HTTP|status(?: code)?[=:]?)\s+(\d{3})\b/i)?.[1])
+  return Number.isInteger(http) && http >= 400 && http <= 599 ? `${stage} failed (HTTP ${http})` : `${stage} failed`
+}
+
 export async function registerSwarm(ctx: Plugin.Context) {
   const location = { directory: ctx.location.directory }
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode", "research-swarm")
-  const sealedInputs = new Map<string, string>()
+  const workers = new Map<string, Worker>()
   let running: { owner: string; stop: AbortController; done?: Promise<void> } | undefined
   let closing = false
 
@@ -29,30 +36,61 @@ export async function registerSwarm(ctx: Plugin.Context) {
       editor.update(id, (agent) => {
         agent.mode = id === ROOT ? "primary" : "subagent"
         agent.hidden = true
+        agent.steps = 3
         agent.permissions = [...permissions]
       })
     }
   })
 
   await ctx.tool.hook("execute.before", (event) => {
-    if (restricted(event.agent) || sealedInputs.has(event.sessionID)) {
-      throw new Error("Research swarm sessions cannot execute tools.")
+    const worker = workers.get(event.sessionID)
+    if (!worker && !restricted(event.agent)) return
+    if (!worker || event.agent !== WORKER || event.tool !== "websearch" || worker.attempted) {
+      throw new Error("A research worker can run only its assigned web search, once.")
     }
+    worker.attempted = true
+    event.input = { query: worker.lane.query }
   })
-  await ctx.session.hook("context", (event) => {
-    if (restricted(event.agent)) throw new Error("Research swarm sessions only run through /swarm.")
+  await ctx.tool.hook("execute.after", (event) => {
+    const worker = workers.get(event.sessionID)
+    if (!worker || event.tool !== "websearch") return
+    if (event.status === "error") {
+      worker.error = failureStatus("search", event.error)
+      return
+    }
+    const hits = event.result.output
+    worker.sources = Array.isArray(hits) ? sourcesFrom(hits) : []
+    event.result = { content: "Search complete. Use the evidence provided in the next request." }
   })
-  await ctx.session.hook("generate", (event) => {
-    const input = sealedInputs.get(event.sessionID)
-    if (!restricted(event.agent) && input === undefined) return
-    if (event.agent !== WORKER || input === undefined || event.model.providerID !== model.providerID || event.model.id !== model.id) {
+  await ctx.session.hook("context", async (event) => {
+    const worker = workers.get(event.sessionID)
+    if (!worker && !restricted(event.agent)) return
+    if (!worker || event.agent !== WORKER || event.model.providerID !== model.providerID || event.model.id !== model.id) {
       throw new Error("Research worker request was not authorized by /swarm.")
     }
-    // Replace the entire model request context, including project instructions and stored chat.
-    event.system = [{ type: "text", text: workerSystem }]
+    // A fresh context on each step prevents project instructions and raw tool output from reaching Luna.
+    const input = worker.attempted
+      ? (await blood<{ text: string }>({ op: "prompt", question: worker.question, lane: worker.lane.name, sources: worker.sources })).text
+      : `Call websearch once with this exact query: ${JSON.stringify(worker.lane.query)}`
+    event.system = [{ type: "text", text: worker.attempted ? workerSystem : "Run the assigned search before answering." }]
     event.messages = [{ role: "user", content: [{ type: "text", text: input }] }]
-    event.tools = {}
-    event.options = { maxOutputTokens: 2_000 }
+    for (const name of Object.keys(event.tools)) {
+      if (worker.attempted || name !== "websearch") delete event.tools[name]
+    }
+    if (!worker.attempted && !event.tools.websearch) {
+      worker.error = "OpenCode websearch unavailable"
+      throw new Error(worker.error)
+    }
+    event.options.maxTokens = 2_000
+  })
+  await ctx.session.hook("generate", (event) => {
+    if (restricted(event.agent) || workers.has(event.sessionID)) throw new Error("Use /swarm to start research workers.")
+  })
+  await ctx.session.hook("title", (event) => {
+    if (workers.has(event.sessionID)) event.result = "Research worker"
+  })
+  await ctx.session.hook("retry", (event) => {
+    if (workers.has(event.sessionID)) event.decision = { retry: false }
   })
 
   type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
@@ -64,7 +102,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
   await ctx.command.transform((editor) => {
     editor.add({
       name: "swarm",
-      description: "Run 24 isolated Luna research lanes using OpenCode Web Search.",
+      description: "Run 24 native Luna workers using OpenCode Web Search, or use --quick for one.",
       async execute({ sessionID, prompt }) {
         if (running) throw new Error("A swarm is already running in this workspace.")
         if (!existsSync(join(import.meta.dir, "../bin/research-swarm"))) {
@@ -73,17 +111,21 @@ export async function registerSwarm(ctx: Plugin.Context) {
         if (prompt.files?.length || prompt.agents?.length || prompt.skills?.length) {
           throw new Error("/swarm accepts a plain-text question only.")
         }
-        const question = clean(prompt.text).trim()
+        const input = clean(prompt.text).trim()
+        const quick = /^--quick(?:\s|$)/.test(input)
+        const question = quick ? input.slice("--quick".length).trim() : input
         const run = { owner: sessionID, stop: new AbortController(), done: undefined as Promise<void> | undefined }
         running = run
         const signal = run.stop.signal
         try {
-          const { waves } = await blood<{ waves: Lane[][] }>({ op: "plan", question })
+          const plan = await blood<{ waves: Lane[][] }>({ op: "plan", question })
+          const waves = quick ? [plan.waves[0]!.slice(0, 1)] : plan.waves
+          const queries = waves.flat().map((lane) => lane.query)
           await ctx.permission.assert({
             sessionID,
             action: "websearch",
-            resources: waves.flat().map((lane) => lane.query),
-            save: ["*"],
+            resources: queries,
+            save: queries,
           })
           signal.throwIfAborted()
           await mkdir(state, { recursive: true, mode: 0o700 })
@@ -94,32 +136,38 @@ export async function registerSwarm(ctx: Plugin.Context) {
             const parent = await ctx.session.create({
               agent: ROOT, title: "Research swarm", location, permissions,
             }, { signal })
-            const findings = await collect(waves, signal,
-              async (lane, deadline) => {
-                const result = await ctx.websearch.query({ location, query: lane.query }, { signal: deadline })
-                return sourcesFrom(result.data.results)
-              },
-              async (lane, sources, deadline) => {
-                const { text } = await blood<{ text: string }>({ op: "prompt", question, lane: lane.name, sources })
-                const child = await ctx.session.create({
-                  parentID: parent.id, agent: WORKER, title: lane.name, model, permissions,
+            const findings = await collect(waves, signal, async (lane, deadline) => {
+              const child = await ctx.session.create({
+                parentID: parent.id, agent: WORKER, title: lane.name, model,
+                permissions: [...permissions, { action: "websearch", resource: "*", effect: "allow" }],
+              }, { signal: deadline })
+              const worker: Worker = { question, lane, attempted: false, sources: [] }
+              workers.set(child.id, worker)
+              try {
+                await ctx.session.prompt({
+                  sessionID: child.id, text: "Run the assigned research lane.",
                 }, { signal: deadline })
-                sealedInputs.set(child.id, text)
-                try {
-                  const generated = await ctx.session.generate({
-                    sessionID: child.id, prompt: "Select evidence for this research lane.",
-                  }, { signal: deadline })
-                  return generated.text
-                } finally {
-                  sealedInputs.delete(child.id)
-                }
-              },
-            )
-            const { text } = await blood<{ text: string }>({ op: "report", question, findings, cancelled: signal.aborted })
+                await ctx.session.wait({ sessionID: child.id }, { signal: deadline })
+                const transcript = await ctx.session.context({ sessionID: child.id }, { signal: deadline })
+                const last = transcript.findLast((message) => message.type === "assistant")
+                const answer = last?.content.filter((part) => part.type === "text").map((part) => part.text).join("") ?? ""
+                const status = worker.error ?? (last?.error ? failureStatus("Luna review", last.error)
+                  : !worker.attempted ? "worker did not search"
+                  : !worker.sources.length ? "search returned no usable excerpts"
+                  : !answer || answer.length > 6_000 ? "worker returned no usable answer"
+                  : "ok")
+                return { sources: worker.sources, answer, status }
+              } finally {
+                workers.delete(child.id)
+                if (deadline.aborted) await ctx.session.interrupt({ sessionID: child.id, resume: false }).catch(() => {})
+              }
+            })
+            const { text, citations } = await blood<{ text: string; citations: number }>({ op: "report", question, findings, cancelled: signal.aborted })
             const temporary = join(directory, ".report")
             await writeFile(temporary, text, { flag: "wx", mode: 0o600 })
             await rename(temporary, report)
-            await notice(sessionID, `Research swarm ${signal.aborted ? "stopped" : "finished"}. Report: ${report}`)
+            const status = signal.aborted ? "stopped" : citations === 0 ? "returned no verified citations" : `found ${citations} cited sources`
+            await notice(sessionID, `Research swarm ${status}. Report: ${report}`)
           })().catch(async () => {
             await notice(sessionID, "Research swarm stopped before a report was written. Check the Blood build and OpenCode's model and search connections.").catch(() => {})
           }).finally(() => { running = undefined })

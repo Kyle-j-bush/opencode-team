@@ -18,9 +18,9 @@ The tracking is written in [Blood](https://github.com/anomalyco/blood). TypeScri
 
 ## Research swarm
 
-Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a Web Search provider connected. The command honors the chat's `websearch` permission. `/swarm-stop` stops the active run from the same chat and saves completed evidence.
+Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a Web Search provider connected. Use `/swarm --quick <question>` for one worker. The command honors the chat's `websearch` permission. `/swarm-stop` stops the active run from the same chat and saves completed evidence.
 
-Blood assigns the searches up front. The plugin runs them through OpenCode Web Search and gives each Luna child only its search excerpts, with zero tools and no access to the originating chat or project instructions. It never lets a worker pick a new query, open a browser, or follow an arbitrary URL. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
+Blood assigns the searches up front. Each Luna worker runs a normal OpenCode child-session turn with access to exactly one built-in `websearch` call, using only its assigned query. After the search, the worker sees bounded excerpts and no tools. Workers get neither the originating chat nor project instructions. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
 
 Blood checks worker-selected quotes against the returned excerpts, deduplicates citations, and writes an extractive report with coverage and failures. Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). The invoking chat receives the report path, never the evidence or the workers' text. A source can still mislead a worker about what is relevant or make false claims; exact quotes provide provenance, not verification of the claims themselves.
 
