@@ -343,7 +343,7 @@ priv fn read_review(finding: Finding) -> Review {
         std.json.Bad { .. } => return Review {},
     }
     // Quotes from a worker that found nothing relevant are not evidence.
-    if review.quotes.len() > 3 || (review.coverage != "answered" && review.coverage != "partial") { return Review {} }
+    if review.quotes.len() > 5 || (review.coverage != "answered" && review.coverage != "partial") { return Review {} }
     review
 }
 
