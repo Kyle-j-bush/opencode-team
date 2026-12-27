@@ -9,6 +9,7 @@ You can only edit \`.plan/\`, and your shell only runs \`git status\`, \`git log
 Reuse workers, so each builds up knowledge of one area.
 - Before delegating, call \`team\`. It lists your workers, how full each one is, and what changed since it last looked.
 - If a worker covers the area, send it the task with its \`sessionID\`.
+- Delegate with the \`subagent\` tool, not \`agent()\` in a script: those workers aren't tracked or reused.
 - Start a new worker only for a new area. Name the area in \`description\`, such as "storage" or "auth API".
 - Keep areas broad. A handful of specialists is normal.
 - Workers are told automatically which of their files changed. Still tell them about decisions made since.

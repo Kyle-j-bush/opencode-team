@@ -1,0 +1,212 @@
+/// One request from the plugin in, one reply out. Worker state lives in <root>/.plan/team.
+namespace team
+
+pub struct BadRequest {
+    pub why: str
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub notice: str = ""
+    pub text: str = ""
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+fn state_dir(root: str) -> str {
+    std.path.join(root, ".plan/team")
+}
+
+/// Ids become file names, so anything that could leave the state directory is refused.
+fn state_path(root: str, id: str) -> str fails { BadRequest } {
+    if id.is_empty() || id.contains("/") || id.starts_with(".") { fail BadRequest { why: "bad worker id" } }
+    let name = id.clone()
+    name.push(".json")
+    std.path.join(state_dir(root), name)
+}
+
+fn prepare(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = state_dir(root)
+    std.sys.Fs.make_dir_all(dir)?
+    let ignore = std.path.join(dir, ".gitignore")
+    if !std.sys.Fs.exists(ignore)? { std.sys.Fs.write_atomic(ignore, "*\n")? }
+}
+
+/// The saved worker, or nothing when there is none or its file is unreadable.
+fn load(path: str) -> Option<Worker> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(std.json.decode<Worker>(text)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn save(path: str, w: Worker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.json.encode(w))?
+}
+
+/// Before a worker is resumed: what changed under it.
+fn resume(root: str, id: str) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { BadRequest, std.sys.IoError } {
+    let path = state_path(root, id)?
+    if !std.sys.Fs.exists(path)? { return Reply {} }
+    let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(5))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let saved = load(path)
+    let .Some(w) = saved else { return Reply {} }
+    let changed = changed_files(w)
+    w.pending = .Some(Pending { at: now_ms(), changed: changed.len() })
+    save(path, w)?
+    Reply { notice: notice(changed, root) }
+}
+
+/// The subagent tool launched or messaged a worker.
+fn delegated(req: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { BadRequest, std.sys.IoError } {
+    let root = text_of(req, "root")
+    let id = text_of(req, "worker")
+    let path = state_path(root, id)?
+    prepare(root)?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(5))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let saved = load(path)
+    let w = Worker { id: id.clone(), parent: text_of(req, "parent") }
+    if saved is .Some(old) { w = old.clone() }
+    if w.area.is_empty() { w.area = text_of(req, "area") }
+    let agent = text_of(req, "agent")
+    if !agent.is_empty() { w.agent = agent.clone() }
+    let now = now_ms()
+    // A message to a worker that is still busy joins its run, so the first task stays.
+    if w.task is .None {
+        let resumed = false
+        if req.get_view("resumed") is .Some(r) { resumed = r.as_bool() ?? false }
+        let since = 0i64
+        let changed = 0u64
+        if resumed {
+            since = now
+            if w.pending is .Some(p) {
+                since = p.at
+                changed = p.changed
+            }
+        }
+        w.task = .Some(Task { startedAt: now, since, resumed, changed })
+    }
+    w.pending = .None
+    w.lastActive = now
+    save(path, w)?
+}
+
+/// A worker's tool call finished: note the files it saw.
+fn touched(req: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { BadRequest, std.sys.IoError } {
+    let seen = touches(req)
+    if seen.is_empty() { return }
+    let root = text_of(req, "root")
+    let id = text_of(req, "worker")
+    let path = state_path(root, id)?
+    prepare(root)?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(5))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let saved = load(path)
+    let w = Worker { id: id.clone(), parent: text_of(req, "parent") }
+    if saved is .Some(old) { w = old.clone() }
+    remember(mut w, seen, text_of(req, "cwd"))
+    w.lastActive = now_ms()
+    save(path, w)?
+}
+
+/// A session finished a turn. Sessions that aren't workers have no state and are left alone.
+fn finished(req: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { BadRequest, std.sys.IoError } {
+    let root = text_of(req, "root")
+    let path = state_path(root, text_of(req, "worker"))?
+    if !std.sys.Fs.exists(path)? { return }
+    let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(5))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let saved = load(path)
+    let .Some(w) = saved else { return }
+    settle(mut w)
+    let now = now_ms()
+    let since = now
+    if w.task is .Some(t) { since = t.since }
+    let used = Usage {}
+    if req.get_view("messages") is .Some(messages) { used = usage(messages, since) }
+    w.context = used.context
+    if w.task is .Some(t) {
+        append_row(std.path.join(root, ".plan/scoreboard.jsonl"), Row {
+            at: std.time.format_rfc3339(std.sys.Clock.wall()),
+            worker: w.id.clone(),
+            area: w.area.clone(),
+            agent: w.agent.clone(),
+            outcome: text_of(req, "outcome"),
+            seconds: (now - t.startedAt + 500) / 1000,
+            resumed: t.resumed,
+            changed: t.changed,
+            turns: used.turns,
+            input: used.input,
+            output: used.output,
+            cacheRead: used.cacheRead,
+            cacheWrite: used.cacheWrite,
+            context: used.context,
+        })?
+    }
+    w.task = .None
+    w.lastActive = now
+    save(path, w)?
+}
+
+fn describe(w: Worker, root: str) -> str needs { std.sys.Fs } {
+    let area = if w.area.is_empty() { "unnamed" } else { w.area.clone() }
+    let agent = if w.agent.is_empty() { "worker" } else { w.agent.clone() }
+    let context = "unknown"
+    if w.context > 0 { context = "${(w.context + 500) / 1000}k tokens" }
+    let state = if w.task is .None { "idle" } else { "working now" }
+    let names: Vec<str> = []
+    for path in changed_files(w) {
+        if names.len() == 10 { break }
+        names.push(short_path(root, path))
+    }
+    let changed = if names.is_empty() { "nothing" } else { std.text.join(names, ", ") }
+    "- $area ($agent) sessionID=${w.id}\n  context: $context; knows ${w.files.len()} files; $state\n  changed since it looked: $changed"
+}
+
+/// The workers of one chat, most recently active first.
+fn team(root: str, parent: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = state_dir(root)
+    let mine: Vec<Worker> = []
+    if std.sys.Fs.exists(dir)? {
+        for entry in std.sys.Fs.list(dir)? {
+            if !entry.name.ends_with(".json") || entry.name.starts_with(".") { continue }
+            let saved = load(std.path.join(dir, entry.name))
+            if saved is .Some(w) && w.parent == parent { mine.push(w.clone()) }
+        }
+    }
+    if mine.is_empty() { return "No workers yet in this chat." }
+    mine.sort_by { (a: Worker, b: Worker) -> Ordering => b.lastActive.cmp(a.lastActive) }
+    let parts: Vec<str> = []
+    for w in mine { parts.push(describe(w, root)) }
+    std.text.join(parts, "\n")
+}
+
+pub fn handle(req: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { BadRequest, std.sys.IoError } {
+    let root = text_of(req, "root")
+    if !std.path.is_abs(root) { fail BadRequest { why: "root must be an absolute path" } }
+    let op = text_of(req, "op")
+    if op == "resume" {
+        resume(root, text_of(req, "worker"))?
+    } else if op == "delegated" {
+        delegated(req)?
+        Reply {}
+    } else if op == "touched" {
+        touched(req)?
+        Reply {}
+    } else if op == "finished" {
+        finished(req)?
+        Reply {}
+    } else if op == "team" {
+        Reply { text: team(root, text_of(req, "parent"))? }
+    } else {
+        fail BadRequest { why: "unknown op" }
+    }
+}

@@ -1,27 +1,52 @@
+// Everything the plugin tracks and decides is in the Blood program in ../core. This file only hands it OpenCode's
+// events and passes its answers back.
+import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import { appendFile, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { COORDINATOR, COORDINATOR_PERMISSIONS, REVIEWER, REVIEWER_PERMISSIONS } from "./agents.ts"
-import { changedFiles, fileCalls, newWorker, notice, remember, serial, settle, shortPath, usage, type Worker } from "./ledger.ts"
+
+const CORE = join(import.meta.dir, "../bin/team-core")
 
 type Delegation = { agent?: string; description?: string; prompt: string; sessionID?: string }
+type Reply = { notice: string; text: string }
+
+function run(request: Record<string, unknown>) {
+  return new Promise<Reply>((done, fail) => {
+    const child = spawn(CORE, [], { stdio: ["pipe", "pipe", "pipe"], timeout: 15_000 })
+    let out = ""
+    let err = ""
+    child.stdout.setEncoding("utf8").on("data", (chunk) => (out += chunk))
+    child.stderr.setEncoding("utf8").on("data", (chunk) => (err += chunk))
+    child.stdin.on("error", () => {}) // it exited early, and "close" reports why
+    child.on("error", fail)
+    child.on("close", (code) => {
+      if (code === 0) done(JSON.parse(out))
+      else fail(new Error(err.trim() || `team-core exited ${code}`))
+    })
+    child.stdin.end(JSON.stringify(request))
+  })
+}
 
 export default Plugin.define({
   id: "team",
   async setup(ctx) {
+    if (!existsSync(CORE)) throw new Error(`team: ${CORE} is missing. Run \`bun run build\` in the plugin folder.`)
     const root = ctx.location.directory
-    const queue = serial()
-    const changedOnResume = new Map<string, number>()
 
-    const load = async (id: string) => (await ctx.storage.get(`worker/${id}`)) as Worker | undefined
-
-    /** All writes to a worker go through here, one at a time. */
-    const update = (id: string, parent: string, change: (worker: Worker) => void | Promise<void>) =>
-      queue(id, async () => {
-        const worker = (await load(id)) ?? newWorker(id, root, parent)
-        await change(worker)
-        await ctx.storage.set(`worker/${id}`, worker)
-      })
+    /** Tracking must never fail the call it watches. OpenCode doesn't keep plugin logs, so failures go in a file. */
+    const quietly = async (work: () => Promise<unknown>) => {
+      try {
+        await work()
+      } catch (error) {
+        console.error("team:", error)
+        const log = join(root, ".plan/team")
+        await mkdir(log, { recursive: true })
+          .then(() => appendFile(join(log, "errors.log"), `${new Date().toISOString()} ${error}\n`))
+          .catch(() => {})
+      }
+    }
 
     await ctx.agent.transform((editor) => {
       editor.update("coordinator", (agent) => {
@@ -38,95 +63,52 @@ export default Plugin.define({
       })
     })
 
-    // A returning worker is told what moved under it.
-    await ctx.tool.hook("execute.before", async (event) => {
-      if (event.tool !== "subagent") return
-      const input = event.input as Delegation
-      if (!input.sessionID) return
-      const worker = await load(input.sessionID)
-      if (!worker) return
-      const changed = changedFiles(worker)
-      changedOnResume.set(worker.id, changed.length)
-      const text = notice(changed, root)
-      if (text) event.input = { ...input, prompt: `${input.prompt}\n\n${text}` }
-    })
-
-    await ctx.tool.hook("execute.after", async (event) => {
-      if (event.status !== "completed") return
-
-      if (event.tool === "subagent") {
+    await ctx.tool.hook("execute.before", (event) =>
+      quietly(async () => {
+        if (event.tool !== "subagent") return
         const input = event.input as Delegation
-        const child = (event.result.metadata as { sessionID?: string } | undefined)?.sessionID
-        if (!child) return
-        await update(child, event.sessionID, (worker) => {
-          worker.area ||= input.description ?? ""
-          worker.agent = input.agent ?? worker.agent
-          worker.task = { startedAt: Date.now(), resumed: !!input.sessionID, changed: changedOnResume.get(child) ?? 0 }
-          changedOnResume.delete(child)
-        })
-        return
-      }
+        if (!input.sessionID) return
+        const { notice } = await run({ op: "resume", root, worker: input.sessionID })
+        if (notice) event.input = { ...input, prompt: `${input.prompt}\n\n${notice}` }
+      }),
+    )
 
-      const calls = fileCalls(event.tool, event.input, event.result.metadata)
-      if (!calls.length) return
-      const session = await ctx.session.get({ sessionID: event.sessionID })
+    await ctx.tool.hook("execute.after", (event) =>
+      quietly(async () => {
+        if (event.status !== "completed") return
+
+        if (event.tool === "subagent") {
+          const input = event.input as Delegation
+          const worker = (event.result.metadata as { sessionID?: string } | undefined)?.sessionID
+          if (!worker) return
+          await run({ op: "delegated", root, worker, parent: event.sessionID, area: input.description, agent: input.agent, resumed: !!input.sessionID })
+          return
+        }
+
+        const session = await ctx.session.get({ sessionID: event.sessionID })
+        if (!session.parentID) return
+        await run({ op: "touched", root, worker: session.id, parent: session.parentID, cwd: session.location.directory, tool: event.tool, input: event.input, metadata: event.result.metadata })
+      }),
+    )
+
+    const finished = async (id: string, outcome: string) => {
+      const session = await ctx.session.get({ sessionID: id as never })
       if (!session.parentID) return
-      await update(session.id, session.parentID, (worker) => remember(worker, calls, session.location.directory))
-    })
-
-    /** A worker finished a turn: snapshot what it changed and add a line to the scoreboard. */
-    const finish = async (id: string, outcome: string) => {
-      const known = await load(id)
-      if (!known || known.root !== root) return
-      const messages = await ctx.session.context({ sessionID: id as never })
-      await update(id, known.parent, async (worker) => {
-        settle(worker)
-        const task = worker.task
-        const used = usage(messages, task?.startedAt ?? Date.now())
-        worker.context = used.context
-        if (!task) return
-        delete worker.task
-        await mkdir(join(root, ".plan"), { recursive: true })
-        await appendFile(
-          join(root, ".plan", "scoreboard.jsonl"),
-          JSON.stringify({ at: new Date().toISOString(), worker: id, area: worker.area, agent: worker.agent, outcome, seconds: Math.round((Date.now() - task.startedAt) / 1000), resumed: task.resumed, changed: task.changed, ...used }) + "\n",
-        )
-      })
+      const messages = (await ctx.session.context({ sessionID: id as never })) as readonly {
+        type: string
+        tokens?: unknown
+        time?: { created?: unknown }
+      }[]
+      await run({ op: "finished", root, worker: id, outcome, messages: messages.map((m) => ({ type: m.type, tokens: m.tokens, created: Number(m.time?.created) })) })
     }
 
     const stop = new AbortController()
-    void (async () => {
+    void quietly(async () => {
       const types = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const
       for await (const event of ctx.event.subscribe({ types: [...types], signal: stop.signal })) {
-        await finish(event.data.sessionID, event.type.split(".").at(-1)!).catch((error) =>
-          console.error("team: could not record a finished worker", error),
-        )
+        await quietly(() => finished(event.data.sessionID, event.type.split(".").at(-1)!))
       }
-    })().catch((error) => {
-      if (!stop.signal.aborted) console.error("team: event stream ended", error)
     })
-
-    const describe = async (parent: string) => {
-      const workers: Worker[] = []
-      let after: string | undefined
-      do {
-        const page = await ctx.storage.scan({ prefix: "worker/", after })
-        workers.push(...page.entries.map((entry) => entry.value as unknown as Worker))
-        after = page.next
-      } while (after)
-      const mine = workers.filter((w) => w.parent === parent).sort((a, b) => b.lastActive - a.lastActive)
-      if (!mine.length) return "No workers yet in this chat."
-      return mine
-        .map((w) => {
-          const changed = changedFiles(w).map((path) => shortPath(path, root))
-          return [
-            `- ${w.area || "unnamed"} (${w.agent || "worker"}) sessionID=${w.id}`,
-            `  context: ${w.context ? Math.round(w.context / 1000) + "k tokens" : "unknown"}; knows ${Object.keys(w.files).length} files; ${w.task ? "working now" : "idle"}`,
-            `  changed since it looked: ${changed.length ? changed.slice(0, 10).join(", ") : "nothing"}`,
-          ].join("\n")
-        })
-        .join("\n")
-    }
 
     await ctx.tool.transform((editor) => {
       editor.add({
@@ -135,7 +117,7 @@ export default Plugin.define({
           "List the workers of this chat: area, sessionID, how full each is, and which of the files it knows have changed. Call it before delegating.",
         input: { type: "object", properties: {}, additionalProperties: false },
         options: { codemode: false },
-        execute: async (_input, context) => ({ content: await describe(context.sessionID) }),
+        execute: async (_input, context) => ({ content: (await run({ op: "team", root, parent: context.sessionID })).text }),
       })
     })
 

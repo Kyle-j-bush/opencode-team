@@ -7,9 +7,10 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "bun test",
+    "build": "cd core && \"${BLOOD:-$HOME/.blood/bin/blood}\" build team.main -o ../bin/team-core",
+    "test": "cd core && \"${BLOOD:-$HOME/.blood/bin/blood}\" test && \"${BLOOD:-$HOME/.blood/bin/blood}\" lint && cd .. && bun run build && bun test ./test",
     "typecheck": "tsc --noEmit",
-    "report": "bun scripts/report.ts"
+    "report": "bin/team-core report"
   },
   "devDependencies": {
     "@opencode/plugin": "2.6.7",

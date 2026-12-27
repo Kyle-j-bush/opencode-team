@@ -1,0 +1,160 @@
+namespace team
+
+fn send(text: str) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { BadRequest, std.sys.IoError, std.json.Bad } {
+    handle(std.json.Value.parse(text)?)?
+}
+
+fn worker() -> Worker { Worker { id: "ses_child", parent: "ses_parent" } }
+
+fn see(mut w: Worker, tool: str, path: str, root: str) needs { std.sys.Fs } {
+    remember(mut w, [Touch { tool: tool.clone(), path: path.clone() }], root)
+}
+
+test "flags files that changed or were deleted after the worker saw them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("team")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for name in ["a.txt", "b.txt", "c.txt"] { std.sys.write_text(std.path.join(root, name), "one")? }
+        let w = worker()
+        for name in ["a.txt", "b.txt", "c.txt"] { see(mut w, "read", name, root) }
+        assert changed_files(w).len() == 0
+        std.sys.write_text(std.path.join(root, "a.txt"), "two")?
+        std.sys.Fs.remove(std.path.join(root, "b.txt"))?
+        let changed = changed_files(w)
+        assert changed.len() == 2
+        assert notice(changed, root).contains("a.txt, b.txt (deleted). Re-read")
+    }
+}
+
+test "rewriting the same content is not a change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("team")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(std.path.join(root, "a.txt"), "one")?
+        let w = worker()
+        see(mut w, "read", "a.txt", root)
+        std.sys.write_text(std.path.join(root, "a.txt"), "one")?
+        assert notice(changed_files(w), root) == ""
+    }
+}
+
+test "settling takes in the worker's own edits, not files it only read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("team")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for name in ["edited.txt", "read.txt"] { std.sys.write_text(std.path.join(root, name), "one")? }
+        let w = worker()
+        see(mut w, "edit", "edited.txt", root)
+        see(mut w, "read", "read.txt", root)
+        for name in ["edited.txt", "read.txt"] { std.sys.write_text(std.path.join(root, name), "two")? }
+        settle(mut w)
+        let changed = changed_files(w)
+        assert changed.len() == 1
+        assert changed[0].ends_with("read.txt")
+    }
+}
+
+test "ignores notes, git, dependencies and directories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("team")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = worker()
+        for name in [".plan/x.md", ".git/config", "node_modules/a/i.js", "."] { see(mut w, "read", name, root) }
+        assert w.files.len() == 0
+    }
+}
+
+test "takes the file calls a Code Mode script made, leaving out failures" {
+    let call = std.json.Value.parse(r#"{"tool":"execute","input":{"code":""},"metadata":{"toolCalls":[
+        {"status":"completed","tool":"write","input":{"path":"a.txt"}},
+        {"status":"error","tool":"read","input":{"path":"b.txt"}},
+        {"status":"completed","tool":"shell","input":{"command":"ls"}}]}}"#)?
+    let seen = touches(call)
+    assert seen.len() == 1
+    assert seen[0].tool == "write" && seen[0].path == "a.txt"
+}
+
+test "reads the paths out of a patch" {
+    let call = std.json.Value.parse(r#"{"tool":"patch","input":{"patchText":"*** Begin Patch\n*** Update File: a.ts\n*** Move to: b.ts\n*** Add File: c.ts\n*** Delete File: d.ts\n*** End Patch"}}"#)?
+    let paths: Vec<str> = []
+    for touch in touches(call) { paths.push(touch.path.clone()) }
+    assert std.text.join(paths, " ") == "a.ts b.ts c.ts d.ts"
+}
+
+test "totals only this task's steps and sizes the latest request" {
+    let messages = std.json.Value.parse(r#"[
+        {"type":"assistant","created":1,"tokens":{"input":5,"output":2,"reasoning":1,"cache":{"read":100,"write":10}}},
+        {"type":"user"},
+        {"type":"assistant","created":10,"tokens":{"input":7,"output":2,"reasoning":1,"cache":{"read":100,"write":10}}},
+        {"type":"assistant","created":11,"tokens":{"input":8,"output":2,"reasoning":1,"cache":{"read":100,"write":10}}}]"#)?
+    let got = usage(messages, 10)
+    assert got.turns == 2 && got.input == 15 && got.output == 6
+    assert got.cacheRead == 200 && got.cacheWrite == 20 && got.context == 120
+}
+
+test "a chat: delegate, read, finish, change, resume, finish" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("team")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(root, "a.txt")
+        std.sys.write_text(file, "one")?
+
+        let who = "\"root\":\"$root\",\"worker\":\"ses_a\",\"parent\":\"ses_p\""
+        let done = "\"op\":\"finished\",\"outcome\":\"succeeded\",\"messages\":[{\"type\":\"assistant\",\"created\":1,\"tokens\":{\"input\":5}},{\"type\":\"assistant\",\"created\":99999999999999,\"tokens\":{\"input\":7}}]"
+        send("{$who,\"op\":\"delegated\",\"area\":\"stats\",\"agent\":\"general\",\"resumed\":false}")?
+        send("{$who,\"op\":\"touched\",\"cwd\":\"$root\",\"tool\":\"read\",\"input\":{\"path\":\"a.txt\"}}")?
+        send("{$who,$done}")?
+
+        let ask = "{\"op\":\"team\",\"root\":\"$root\",\"parent\":\"ses_p\"}"
+        let listed = send(ask)?.text.clone()
+        assert listed.starts_with("- stats (general) sessionID=ses_a")
+        assert listed.contains("knows 1 files; idle") && listed.contains("changed since it looked: nothing")
+
+        std.sys.write_text(file, "two")?
+        assert send("{$who,\"op\":\"resume\"}")?.notice.contains("a.txt")
+        send("{$who,\"op\":\"delegated\",\"area\":\"other\",\"agent\":\"general\",\"resumed\":true}")?
+        send("{$who,$done}")?
+
+        let board = std.sys.Fs.read_text(std.path.join(root, ".plan/scoreboard.jsonl"))?
+        let lines = board.trim().split("\n")
+        assert lines.len() == 2
+        let first = std.json.decode<Row>(lines[0])?
+        let second = std.json.decode<Row>(lines[1])?
+        assert first.turns == 2 && !first.resumed && first.changed == 0
+        assert second.turns == 1 && second.resumed && second.changed == 1
+        assert second.area == "stats"
+        assert table(board).contains("stats")
+    }
+}
+
+test "a message to a busy worker keeps the first task" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("team")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let who = "\"root\":\"$root\",\"worker\":\"ses_a\",\"parent\":\"ses_p\",\"op\":\"delegated\",\"area\":\"a\""
+        send("{$who,\"resumed\":false}")?
+        send("{$who,\"resumed\":true}")?
+        let saved = std.sys.Fs.read_text(std.path.join(root, ".plan/team/ses_a.json"))?
+        let w = std.json.decode<Worker>(saved)?
+        let .Some(task) = w.task else { fail std.Malformed { at: 0 } }
+        assert !task.resumed
+    }
+}
+
+test "refuses ids that would leave the state folder, and unfinished sessions cost nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("team")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad: Option<Reply> = try send("{\"op\":\"delegated\",\"root\":\"$root\",\"worker\":\"../x\"}")
+        assert bad is .None
+        send("{\"op\":\"finished\",\"root\":\"$root\",\"worker\":\"ses_nobody\"}")?
+        assert !std.sys.Fs.exists(std.path.join(root, ".plan"))?
+    }
+}
