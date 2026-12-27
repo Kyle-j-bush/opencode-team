@@ -131,6 +131,13 @@ test "a follow-up search can complete a topic" {
     assert report.gaps.is_empty()
     assert report.citations == 2
 }
+test "a takeaway may cite more than four sources" {
+    let input = """
+        {"findings":[{"text":"Well supported","sources":[1,2,3,4,5]}],"action":"verify_claims"}
+        """
+    assert format_synthesis(input, 5).text == "- Well supported [1] [2] [3] [4] [5]\n"
+}
+
 test "one incomplete planner entry does not discard the others" {
     let answer = """
         {"topics":[{"name":"No query"},{"name":"Good","query":"halfpenny 1984"}]}

@@ -418,7 +418,7 @@ priv fn format_synthesis(input: str, citations: u64) -> Handoff {
     let text = ""
     for finding in synthesis.findings {
         let claim = finding.text.trim()
-        if claim.is_empty() || claim.len() > 600 || finding.sources.is_empty() || finding.sources.len() > 4 {
+        if claim.is_empty() || claim.len() > 600 || finding.sources.is_empty() || finding.sources.len() > 8 {
             continue
         }
         let refs = ""
