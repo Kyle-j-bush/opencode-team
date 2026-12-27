@@ -4,7 +4,7 @@ export type Finding = {
   lane: string
   sources: Source[]
   answer: string
-  status: "ok" | "no source text" | "search failed" | "review failed" | "cancelled"
+  status: string
 }
 
 const binary = new URL("../bin/research-swarm", import.meta.url)
@@ -50,27 +50,18 @@ export function sourcesFrom(hits: readonly { url: string; title?: string; conten
 export async function collect(
   waves: Lane[][],
   signal: AbortSignal,
-  search: (lane: Lane, signal: AbortSignal) => Promise<Source[]>,
-  review: (lane: Lane, sources: Source[], signal: AbortSignal) => Promise<string>,
+  runLane: (lane: Lane, signal: AbortSignal) => Promise<Omit<Finding, "lane">>,
 ): Promise<Finding[]> {
   const findings: Finding[] = []
   for (const wave of waves) {
     findings.push(...await Promise.all(wave.map(async (lane): Promise<Finding> => {
       const empty: Finding = { lane: lane.name, sources: [], answer: "", status: "cancelled" }
       if (signal.aborted) return empty
-      let sources: Source[]
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)])
       try {
-        sources = await search(lane, AbortSignal.any([signal, AbortSignal.timeout(40_000)]))
+        return { lane: lane.name, ...await runLane(lane, deadline) }
       } catch {
-        return { ...empty, status: signal.aborted ? "cancelled" : "search failed" }
-      }
-      if (signal.aborted) return empty
-      if (!sources.length) return { ...empty, status: "no source text" }
-      try {
-        const answer = await review(lane, sources, AbortSignal.any([signal, AbortSignal.timeout(120_000)]))
-        return { ...empty, sources, answer: answer.length <= 6_000 ? answer : "", status: "ok" }
-      } catch {
-        return { ...empty, status: signal.aborted ? "cancelled" : "review failed" }
+        return { ...empty, status: signal.aborted ? "cancelled" : deadline.aborted ? "worker timed out" : "worker failed to start or finish" }
       }
     })))
   }

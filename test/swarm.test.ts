@@ -7,17 +7,16 @@ test("research runs six lanes at a time and keeps successful lanes after failure
   let peak = 0
   const evidence = [{ url: "https://example.org/", title: "", text: "A source made a statement long enough to quote." }]
   const findings = await collect(waves, new AbortController().signal, async (lane) => {
-    if (lane.id === 2) throw new Error("search unavailable")
+    if (lane.id === 2) throw new Error("worker unavailable")
     active++
     peak = Math.max(active, peak)
-    return evidence
-  }, async () => {
+    await Promise.resolve()
     active--
-    return "[]"
+    return { sources: evidence, answer: "[]", status: "ok" }
   })
   expect(peak).toBe(6)
   expect(findings).toHaveLength(24)
-  expect(findings[2]?.status).toBe("search failed")
+  expect(findings[2]?.status).toBe("worker failed to start or finish")
   expect(findings.filter((item) => item.status === "ok")).toHaveLength(23)
 })
 
@@ -29,8 +28,8 @@ test("cancelling a swarm prevents later waves from starting", async () => {
     started++
     await Promise.resolve()
     stop.abort()
-    return []
-  }, async () => { throw new Error("no review should start") })
+    throw stop.signal.reason
+  })
   expect(started).toBe(6)
   expect(findings.every((item) => item.status === "cancelled")).toBe(true)
 })

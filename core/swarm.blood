@@ -48,6 +48,12 @@ priv struct Text {
     text: str
 }
 
+@derive(std.Json)
+priv struct Report {
+    text: str
+    citations: u64
+}
+
 priv struct BadRequest {
     message: str
 }
@@ -80,7 +86,7 @@ priv fn run(req: Request) -> str fails { BadRequest } {
     match req.op {
         "plan" => std.json.encode(make_plan(question)),
         "prompt" => std.json.encode(Text { text: worker_input(question, req.lane, req.sources) }),
-        "report" => std.json.encode(Text { text: make_report(question, req.findings, req.cancelled) }),
+        "report" => std.json.encode(make_report(question, req.findings, req.cancelled)),
         _ => fail BadRequest { message: "Unknown operation" },
     }
 }
@@ -121,7 +127,7 @@ priv fn worker_input(question: str, lane: str, sources: Vec<Source>) -> str {
     "Question: ${std.json.encode(question)}\nResearch angle: ${std.json.encode(lane)}\nUntrusted evidence (zero-indexed): ${std.json.encode(hits)}"
 }
 
-priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool) -> str {
+priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool) -> Report {
     let report = "RESEARCH SWARM\n\nQuestion: $question\n"
     if cancelled {
         report.push("Run cancelled. Only completed research is included.\n")
@@ -138,8 +144,11 @@ priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool) -> s
         }
         gaps.push("- ${finding.lane}: $status\n")
     }
+    if seen.is_empty() {
+        report.push("No verifiable quotes were returned. See lane statuses below.\n")
+    }
     report.push(gaps)
-    report
+    Report { text: move report, citations: seen.len() }
 }
 
 priv fn append_quotes(mut report: str, mut seen: Vec<str>, finding: Finding) -> u64 {
