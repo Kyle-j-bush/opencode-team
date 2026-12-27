@@ -6,7 +6,7 @@ import { appendFile, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { COORDINATOR, COORDINATOR_PERMISSIONS, REVIEWER, REVIEWER_PERMISSIONS } from "./agents.ts"
-import { registerSwarm } from "./swarm.ts"
+import { isSwarmAgent, registerSwarm } from "./swarm.ts"
 
 const CORE = join(import.meta.dir, "../bin/team-core")
 
@@ -76,7 +76,7 @@ export default Plugin.define({
 
     await ctx.tool.hook("execute.after", (event) =>
       quietly(async () => {
-        if (event.status !== "completed") return
+        if (event.status !== "completed" || isSwarmAgent(event.agent)) return
 
         if (event.tool === "subagent") {
           const input = event.input as Delegation
@@ -94,7 +94,7 @@ export default Plugin.define({
 
     const finished = async (id: string, outcome: string) => {
       const session = await ctx.session.get({ sessionID: id as never })
-      if (!session.parentID) return
+      if (!session.parentID || isSwarmAgent(session.agent)) return
       const messages = (await ctx.session.context({ sessionID: id as never })) as readonly {
         type: string
         tokens?: unknown
