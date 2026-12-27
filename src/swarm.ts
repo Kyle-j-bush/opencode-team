@@ -205,12 +205,22 @@ export async function registerSwarm(ctx: Plugin.Context) {
     return { answer: text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1), error: last?.error }
   }
 
+  // Without this mark, OpenCode reports every finished worker to the coordinator and wakes it. The coordinator may not
+  // run, so each wake-up failed and played the error sound. OpenCode marks its own `agent()` children the same way; if a
+  // later version ignores the mark, only the noise comes back.
+  const createWorker = async (input: Parameters<typeof ctx.session.create>[0], signal: AbortSignal) => {
+    const child = await ctx.session.create(input, { signal })
+    await ctx.session.update({
+      sessionID: child.id, metadata: { codemodeAgent: { childID: child.id, structured: false, kind: "agent" } },
+    }, { signal })
+    return child
+  }
   // One tool-free Luna turn. A failure returns an empty answer, which the Blood core treats as unusable.
   const think = async (parentID: SessionID, title: string, step: Step, signal: AbortSignal) => {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(step.mode.minutes * 60_000)])
     let id: SessionID | undefined
     try {
-      const child = await ctx.session.create({ parentID, agent: WORKER, title, model, permissions }, { signal: deadline })
+      const child = await createWorker({ parentID, agent: WORKER, title, model, permissions }, deadline)
       id = child.id
       steps.set(id, step)
       const { answer } = await reply(id, deadline)
@@ -238,10 +248,10 @@ export async function registerSwarm(ctx: Plugin.Context) {
     return { ...plan, waves: plan.waves.map((wave) => wave.map((lane) => ({ name: clean(lane.name), query: clean(lane.query) }))) }
   }
   const runWorker = async (parentID: SessionID, mode: Mode, question: string, lane: Lane, deadline: AbortSignal) => {
-    const child = await ctx.session.create({
+    const child = await createWorker({
       parentID, agent: WORKER, title: lane.name, model,
       permissions: [...permissions, { action: "websearch", resource: "*", effect: "allow" }],
-    }, { signal: deadline })
+    }, deadline)
     const worker: Worker = { mode, question, lane, signal: deadline, sources: [] }
     workers.set(child.id, worker)
     try {
