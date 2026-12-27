@@ -58,7 +58,7 @@ test "follow-up searches only unanswered topics with new queries" {
         Finding { lane: "Failed", query: "failed query", sources: [], answer: "", status: "worker timed out" },
         Finding { lane: "Limited", query: "limited query", sources: [], answer: "", status: "search failed (HTTP 429)" },
     ]
-    let gaps = find_gaps(findings)
+    let gaps = find_gaps(findings, false)
     assert gaps.len() == 2
     assert gaps[0].topic == "Thin"
     assert gaps[1].result.contains("timed out")
@@ -69,11 +69,11 @@ test "follow-up searches only unanswered topics with new queries" {
         Lane { name: "Limited", query: "reworded for no reason" },
         Lane { name: "Failed", query: "a better query" },
     ])
-    let plan = make_followup(answer, findings)
+    let plan = make_followup(answer, findings, 6, false)
     assert plan.waves.len() == 1
     assert plan.waves[0].len() == 1
     assert plan.waves[0][0].name == "Failed"
-    assert make_followup("not json", findings).waves.is_empty()
+    assert make_followup("not json", findings, 6, false).waves.is_empty()
     assert make_report("Q", findings, false, false).gaps == ["Thin", "Failed", "Limited"]
 }
 
@@ -105,6 +105,20 @@ test "report drops invented quotes, keeps distinct excerpts and counts each page
     assert !report.text.contains("does not exist")
     assert report.text.contains("Invented: not answered (nothing relevant found), 0 new excerpt(s)")
     assert report.text.contains("Mirror: answered, 0 new excerpt(s)")
+}
+
+test "deep research looks for a second site behind an answer" {
+    let first = reviewed("Dates", "q1", "answered", "https://a.example/one", "The first excerpt gives both of the dates.")
+    let same = reviewed("Dates", "q2", "answered", "https://www.a.example/two", "Another page of that site gives the dates.")
+    let other = reviewed("Dates", "q3", "answered", "https://b.example/", "An independent site also gives the dates.")
+    let one: Vec<Finding> = [first.clone()]
+    let two: Vec<Finding> = [first.clone(), same]
+    let independent: Vec<Finding> = [first, other]
+    assert find_gaps(one, false).is_empty()
+    let gaps = find_gaps(two, true)
+    assert gaps.len() == 1
+    assert gaps[0].result == "answered by only one site"
+    assert find_gaps(independent, true).is_empty()
 }
 
 test "a follow-up search can complete a topic" {

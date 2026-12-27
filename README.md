@@ -22,16 +22,22 @@ Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a 
 
 | Command | First pass | Follow-up |
 |---|---|---|
-| `/swarm <question>` | up to 6 topics | up to 6 searches |
-| `/swarm --broad <question>` | up to 18 topics, six at a time | up to 6 searches |
+| `/swarm <question>` | up to 6 topics | up to 2 rounds, 18 searches in total |
+| `/swarm --deep <question>` | up to 12 topics | up to 4 rounds, 60 searches in total |
 | `/swarm --quick <question>` | 1 topic | none |
 
-1. **Plan.** Luna splits the question into distinct topics and writes one search for each. It sees the question and the names of the registry packages in the project's `package.json`, so a question about "my plugin" can name the right technology. If planning fails, generic searches are used and the report says so.
+1. **Plan.** Luna splits the question into distinct topics and writes one search for each. It sees the question and the package names in the project's `package.json`, so a question about "my plugin" can name the right technology. Local packages, the project's own scope and scopes mapped to a private registry in `.npmrc` are left out; a private package on the public npm registry cannot be recognized. If planning fails, generic searches are used and the report says so.
 2. **Search.** Each worker is a normal OpenCode child session that can make one built-in `websearch` call with its assigned query. It then reads bounded excerpts with no tools, picks exact quotes, and marks its topic answered, partial or missing.
-3. **Fill gaps.** Topics that are not answered get one more search with a new query. The model writing those queries sees topics and fixed coverage labels, never page text, so a hostile page cannot write a query.
-4. **Report.** Blood checks every quote against its source and counts each page and excerpt once, ignoring tracking parameters, `www` and http/https differences. A tool-free turn adds a short synthesis with numbered references.
+3. **Fill gaps.** Each round gives unanswered topics one more search with a new query, and stops early when nothing is left to fill. `--deep` also looks for a second site behind every answer. The model writing those queries sees topics and fixed coverage labels, never page text, so a hostile page cannot write a query.
+4. **Report.** Blood checks every quote against its source and keeps each distinct excerpt and counts each page once, ignoring tracking parameters, `www` and http/https differences. A tool-free turn adds a short synthesis with numbered references.
 
-Planning, review and synthesis run at `high` reasoning effort. The search turn runs at `low` because its query is already chosen. Searches honor the chat's `websearch` permission; if it is set to ask, you see the exact queries before each pass. Queries go to your search provider. Workers never get the originating chat or project instructions. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
+Planning, review and synthesis run at `high` reasoning effort, or `xhigh` with `--deep`, which also allows more time and a longer synthesis. The search turn runs at `low` because its query is already chosen. Searches honor the chat's `websearch` permission; if it is set to ask, you see the exact queries before each pass. Queries go to your search provider. Workers never get the originating chat or project instructions. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
+
+### Rate limits
+
+Without a connected account, search providers allow only a small anonymous quota. Connect one with `/connect`, or set `"websearch": { "provider": "random" }` in `opencode.json` so OpenCode moves a refused search to another provider. That setting applies to every chat, and queries may then go to any available provider. It can pick Claude's search, which counts toward your Claude plan and returns a written summary; the swarm discards those and searches again.
+
+If every provider refuses, the swarm pauses for 60 seconds and retries each refused search once. If that fails, it stops searching, saves what it has and says so.
 
 Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). They list each topic, whether it was answered, and what was searched. "Answered" is a worker's judgment, and exact quotes establish provenance, not whether a source's claims are true.
 

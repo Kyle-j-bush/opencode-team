@@ -73,6 +73,7 @@ export function sourcesFrom(hits: readonly { url: string; title?: string; conten
 export async function collect(
   waves: Lane[][],
   signal: AbortSignal,
+  laneTimeout: number,
   runLane: (lane: Lane, signal: AbortSignal) => Promise<Omit<Finding, "lane" | "query">>,
 ): Promise<Finding[]> {
   const findings: Finding[] = []
@@ -80,7 +81,7 @@ export async function collect(
     findings.push(...await Promise.all(wave.map(async (lane): Promise<Finding> => {
       const empty: Finding = { lane: lane.name, query: lane.query, sources: [], answer: "", status: "cancelled" }
       if (signal.aborted) return empty
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(180_000)])
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(laneTimeout)])
       try {
         return { lane: lane.name, query: lane.query, ...await runLane(lane, deadline) }
       } catch {

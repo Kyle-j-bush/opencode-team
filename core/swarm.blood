@@ -73,6 +73,7 @@ priv struct Request {
     cancelled: bool = false
     answer: str = ""
     limit: u64 = 6
+    deep: bool = false
     generic: bool = false
     synthesis: str = ""
     citations: u64 = 0
@@ -150,8 +151,8 @@ priv fn run(req: Request) -> str fails { BadRequest } {
     }
     match req.op {
         "plan" => std.json.encode(make_plan(question, req.answer, req.limit)),
-        "gaps" => std.json.encode(Gaps { gaps: find_gaps(req.findings) }),
-        "followup" => std.json.encode(make_followup(req.answer, req.findings)),
+        "gaps" => std.json.encode(Gaps { gaps: find_gaps(req.findings, req.deep) }),
+        "followup" => std.json.encode(make_followup(req.answer, req.findings, req.limit, req.deep)),
         "prompt" => std.json.encode(Text { text: worker_input(question, req.lane, req.sources) }),
         "report" => std.json.encode(make_report(question, req.findings, req.cancelled, req.generic)),
         "synthesis" => std.json.encode(format_synthesis(req.synthesis, req.citations)),
@@ -178,6 +179,10 @@ priv fn make_plan(question: str, answer: str, limit: u64) -> Plan {
             }
         }
     }
+    Plan { waves: in_waves(lanes), generic }
+}
+
+priv fn in_waves(lanes: Vec<Lane>) -> Vec<Vec<Lane>> {
     let waves: Vec<Vec<Lane>> = []
     let wave: Vec<Lane> = []
     for lane in lanes {
@@ -187,15 +192,15 @@ priv fn make_plan(question: str, answer: str, limit: u64) -> Plan {
         }
     }
     if !wave.is_empty() { waves.push(move wave) }
-    Plan { waves: move waves, generic }
+    waves
 }
 
-// A second search is allowed once per unanswered topic, and only with a query that was not tried before.
-priv fn make_followup(answer: str, findings: Vec<Finding>) -> Plan {
-    let gaps = find_gaps(findings)
+// Each round allows one more search per unfinished topic, and only with a query that was not tried before.
+priv fn make_followup(answer: str, findings: Vec<Finding>, limit: u64, deep: bool) -> Plan {
+    let gaps = find_gaps(findings, deep)
     let lanes: Vec<Lane> = []
     for topic in planned(answer) {
-        if lanes.len() == 6 { break }
+        if lanes.len() == limit { break }
         let known = false
         for gap in gaps {
             if gap.topic == topic.name { known = true }
@@ -208,8 +213,7 @@ priv fn make_followup(answer: str, findings: Vec<Finding>) -> Plan {
             lanes.push(topic.clone())
         }
     }
-    if lanes.is_empty() { return Plan { waves: [] } }
-    Plan { waves: [move lanes] }
+    Plan { waves: in_waves(lanes) }
 }
 
 priv fn planned(answer: str) -> Vec<Lane> {
@@ -247,12 +251,14 @@ priv fn same_text(a: str, b: str) -> bool {
     std.text.lower(a) == std.text.lower(b)
 }
 
-priv fn find_gaps(findings: Vec<Finding>) -> Vec<Gap> {
+// Deep research also wants a second site behind every answer.
+priv fn find_gaps(findings: Vec<Finding>, deep: bool) -> Vec<Gap> {
     let gaps: Vec<Gap> = []
     for topic in weigh(findings).topics {
         // A failed search says nothing about the query, so rewording it would not help.
-        if !topic.answered && !topic.failure.starts_with("search failed") {
-            gaps.push(Gap { topic: topic.name.clone(), tried: topic.queries.clone(), result: outcome(topic) })
+        let thin = deep && topic.answered && topic.sites.len() < 2
+        if (!topic.answered || thin) && !topic.failure.starts_with("search failed") {
+            gaps.push(Gap { topic: topic.name.clone(), tried: topic.queries.clone(), result: if thin { "answered by only one site" } else { outcome(topic) } })
         }
     }
     gaps
@@ -279,6 +285,7 @@ priv struct Topic {
     answered: bool
     verified: u64
     fresh: u64
+    sites: Set<str>
     failure: str
 }
 
@@ -300,14 +307,17 @@ priv fn weigh(findings: Vec<Finding>) -> Evidence {
         let review = read_review(finding)
         let verified: u64 = 0
         let fresh: u64 = 0
+        let found: Set<str> = Set.new()
         for item in review.quotes {
             let .Some(source) = finding.sources.get_view(item.source) else { continue }
             let quote = item.quote.trim()
             if quote.len() < 24 || characters(quote) > 500 || !source.text.contains(quote) { continue }
             verified += 1
             let page = page_key(source.url)
+            let site = page.split("/")[0].clone()
+            let _ = found.insert(site.clone())
             if quotes.contains(quote) { continue }
-            let _ = sites.insert(page.split("/")[0].clone())
+            let _ = sites.insert(move site)
             let _ = pages.insert(move page)
             let _ = quotes.insert(quote.clone())
             cited.push(Cited {
@@ -325,12 +335,13 @@ priv fn weigh(findings: Vec<Finding>) -> Evidence {
                 topic.answered = topic.answered || answered
                 topic.verified += verified
                 topic.fresh += fresh
+                for site in found.items_view() { let _ = topic.sites.insert(site.clone()) }
                 topic.failure = failure.clone()
             }
         }
         if !known {
             topics.push(Topic {
-                name: finding.lane.clone(), queries: [finding.query.clone()], answered, verified, fresh, failure: move failure,
+                name: finding.lane.clone(), queries: [finding.query.clone()], answered, verified, fresh, sites: move found, failure: move failure,
             })
         }
     }
@@ -403,7 +414,7 @@ priv fn format_synthesis(input: str, citations: u64) -> Handoff {
     let synthesis = std.json.decode<Synthesis>(input) catch {
         std.json.Bad { .. } => return Handoff {},
     }
-    if synthesis.findings.len() > 5 { return Handoff {} }
+    if synthesis.findings.len() > 12 { return Handoff {} }
     let text = ""
     for finding in synthesis.findings {
         let claim = finding.text.trim()

@@ -14,7 +14,7 @@ test("research runs six lanes at a time and keeps successful lanes after failure
   let active = 0
   let peak = 0
   const evidence = [{ url: "https://example.org/", title: "", text: "A source made a statement long enough to quote." }]
-  const findings = await collect(waves, new AbortController().signal, async (lane) => {
+  const findings = await collect(waves, new AbortController().signal, 5_000, async (lane) => {
     if (lane.name === "Topic 2") throw new Error("worker unavailable")
     active++
     peak = Math.max(active, peak)
@@ -30,7 +30,7 @@ test("research runs six lanes at a time and keeps successful lanes after failure
 
 test("cancelling a swarm prevents later waves from starting", async () => {  const stop = new AbortController()
   let started = 0
-  const findings = await collect(waves, stop.signal, async () => {
+  const findings = await collect(waves, stop.signal, 5_000, async () => {
     started++
     await Promise.resolve()
     stop.abort()
