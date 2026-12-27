@@ -1,3 +1,4 @@
+import { homedir } from "node:os"
 import { join } from "node:path"
 
 export type Lane = { name: string; query: string }
@@ -37,14 +38,19 @@ export function clean(text: string): string {
 
 const tracking = /^(?:utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|yclid|ttclid|twclid|igshid|srsltid|mc_[ce]id|_hs(?:enc|mi))$/i
 
-// Public package names tell the planner what "my project" is built with. Nothing else about the project is read.
+// Package names tell the planner what "my project" is built with. Names that visibly belong to the project, a local
+// source or a private registry are left out; a private package on the public registry cannot be recognized.
 export async function dependencies(directory: string): Promise<string[]> {
   const manifest = await Bun.file(join(directory, "package.json")).json().catch(() => undefined)
   const scope = String(manifest?.name ?? "").match(/^@[^/]+\//)?.[0]
+  const npmrc = await Promise.all([directory, homedir()].map((path) => Bun.file(join(path, ".npmrc")).text().catch(() => "")))
+  const privateScopes = [...npmrc.join("\n").matchAll(/^\s*(@[^:\s]+):registry\s*=\s*(\S+)/gm)]
+    .filter((match) => !match[2]!.includes("//registry.npmjs.org")).map((match) => `${match[1]}/`)
+  if (scope) privateScopes.push(scope)
   return Object.entries({ ...manifest?.dependencies, ...manifest?.devDependencies })
     .filter(([name, version]) => /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name) && name.length <= 100
       // A colon or slash marks a workspace, file, Git or other non-registry package.
-      && typeof version === "string" && !/[:/]/.test(version) && !(scope && name.startsWith(scope)))
+      && typeof version === "string" && !/[:/]/.test(version) && !privateScopes.some((prefix) => name.startsWith(prefix)))
     .map(([name]) => name)
     .slice(0, 60)
 }

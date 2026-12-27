@@ -7,8 +7,14 @@ priv struct Lane {
 }
 
 @derive(std.Json)
+priv struct Draft {
+    name: str = ""
+    query: str = ""
+}
+
+@derive(std.Json)
 priv struct Topics {
-    topics: Vec<Lane>
+    topics: Vec<Draft>
 }
 
 @derive(std.Json)
@@ -88,6 +94,7 @@ priv struct Excerpt {
 priv struct Report {
     text: str
     citations: u64
+    pages: u64
     sites: u64
     topics: u64
     gaps: Vec<str>
@@ -211,12 +218,22 @@ priv fn planned(answer: str) -> Vec<Lane> {
     }
     let lanes: Vec<Lane> = []
     for topic in parsed.topics {
-        let name = topic.name.replace("\n", " ").trim()
-        let query = topic.query.replace("\n", " ").trim()
-        if name.is_empty() || name.len() > 100 || query.len() < 3 || query.len() > 240 { continue }
+        let name = one_line(topic.name)
+        let query = one_line(topic.query)
+        if name.is_empty() || characters(name) > 160 || query.is_empty() || characters(query) > 300 { continue }
         lanes.push(Lane { name: move name, query: move query })
     }
     lanes
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\r", " ").replace("\n", " ").trim()
+}
+
+priv fn characters(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
 }
 
 priv fn has_topic(lanes: Vec<Lane>, topic: Lane) -> bool {
@@ -233,7 +250,8 @@ priv fn same_text(a: str, b: str) -> bool {
 priv fn find_gaps(findings: Vec<Finding>) -> Vec<Gap> {
     let gaps: Vec<Gap> = []
     for topic in weigh(findings).topics {
-        if !topic.answered {
+        // A failed search says nothing about the query, so rewording it would not help.
+        if !topic.answered && !topic.failure.starts_with("search failed") {
             gaps.push(Gap { topic: topic.name.clone(), tried: topic.queries.clone(), result: outcome(topic) })
         }
     }
@@ -267,10 +285,11 @@ priv struct Topic {
 priv struct Evidence {
     cited: Vec<Cited>
     topics: Vec<Topic>
+    pages: u64
     sites: u64
 }
 
-// Checks every quote against its source, then counts each page and each excerpt once across the whole run.
+// Checks every quote against its source. Each distinct excerpt is kept once, and each page counts as one source.
 priv fn weigh(findings: Vec<Finding>) -> Evidence {
     let cited: Vec<Cited> = []
     let topics: Vec<Topic> = []
@@ -284,10 +303,10 @@ priv fn weigh(findings: Vec<Finding>) -> Evidence {
         for item in review.quotes {
             let .Some(source) = finding.sources.get_view(item.source) else { continue }
             let quote = item.quote.trim()
-            if quote.len() < 24 || quote.len() > 500 || !source.text.contains(quote) { continue }
+            if quote.len() < 24 || characters(quote) > 500 || !source.text.contains(quote) { continue }
             verified += 1
             let page = page_key(source.url)
-            if pages.contains(page) || quotes.contains(quote) { continue }
+            if quotes.contains(quote) { continue }
             let _ = sites.insert(page.split("/")[0].clone())
             let _ = pages.insert(move page)
             let _ = quotes.insert(quote.clone())
@@ -315,7 +334,7 @@ priv fn weigh(findings: Vec<Finding>) -> Evidence {
             })
         }
     }
-    Evidence { cited: move cited, topics: move topics, sites: sites.len() }
+    Evidence { cited: move cited, topics: move topics, pages: pages.len(), sites: sites.len() }
 }
 
 priv fn read_review(finding: Finding) -> Review {
@@ -323,7 +342,8 @@ priv fn read_review(finding: Finding) -> Review {
     let review = std.json.decode<Review>(finding.answer) catch {
         std.json.Bad { .. } => return Review {},
     }
-    if review.quotes.len() > 3 { return Review {} }
+    // Quotes from a worker that found nothing relevant are not evidence.
+    if review.quotes.len() > 3 || (review.coverage != "answered" && review.coverage != "partial") { return Review {} }
     review
 }
 
@@ -356,7 +376,7 @@ priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool, gene
     report.push("\nTOPICS\n")
     let gaps: Vec<str> = []
     for topic in evidence.topics {
-        report.push("- ${topic.name}: ${outcome(topic)}, ${topic.fresh} new source(s)\n")
+        report.push("- ${topic.name}: ${outcome(topic)}, ${topic.fresh} new excerpt(s)\n")
         for query in topic.queries {
             report.push("    searched: $query\n")
         }
@@ -374,7 +394,7 @@ priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool, gene
         report.push("No verifiable quotes were returned.\n")
     }
     Report {
-        text: move report, citations: excerpts.len(), sites: evidence.sites,
+        text: move report, citations: excerpts.len(), pages: evidence.pages, sites: evidence.sites,
         topics: evidence.topics.len(), gaps: move gaps, evidence: move excerpts,
     }
 }
@@ -397,7 +417,7 @@ priv fn format_synthesis(input: str, citations: u64) -> Handoff {
             }
         }
         if !refs.is_empty() {
-            text.push("- ${claim.replace("\n", " ")}$refs\n")
+            text.push("- ${one_line(claim)}$refs\n")
         }
     }
     if text.is_empty() { return Handoff {} }
