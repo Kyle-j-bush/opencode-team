@@ -14,7 +14,7 @@ const planSystem = [
   "Plan web searches for the user's research question.",
   "First work out which distinct sub-questions must be answered to answer it well. Then write one search query for each.",
   'Return JSON only: {"topics":[{"name":"the sub-question in a few words","query":"the search query"}]}.',
-  "Return at most max_topics, most important first. Aim for at least four unless the question asks for a single fact: cover each part of the question, then the who, when, how, consequences and disagreements that a complete answer would state. Topics must not overlap. Keep names under 80 characters and queries under 200.",
+  "Return at most max_topics, most important first. Return at least min_topics unless the question asks for a single fact: cover each part of the question, then the who, when, how, consequences and disagreements that a complete answer would state. Topics must not overlap. Keep names under 80 characters and queries under 200.",
   "Write queries as an expert would type them into a search engine: 3–15 words naming the specific technology, event, product or behavior.",
   "Never pad a query with generic source labels such as 'academic reports'. Include a topic for evidence against the obvious answer when it matters.",
   "project_dependencies lists packages used in the user's current project. Use it only to work out which technology a question about 'my' or 'this' project means, and name it in the queries. If the project is a plugin or app for a particular platform, name that platform in at least two queries.",
@@ -51,9 +51,9 @@ function nextStep(action: string) {
 
 // Total searches stay within topics × (1 + rounds): 1, 18 and 60.
 const modes = {
-  quick: { topics: 1, rounds: 0, effort: "high", takeaways: 5, minutes: 3 },
-  normal: { topics: 6, rounds: 2, effort: "high", takeaways: 5, minutes: 3 },
-  deep: { topics: 12, rounds: 4, effort: "xhigh", takeaways: 12, minutes: 10 },
+  quick: { atLeast: 1, topics: 1, rounds: 0, effort: "high", takeaways: 5, minutes: 3 },
+  normal: { atLeast: 4, topics: 6, rounds: 2, effort: "high", takeaways: 5, minutes: 3 },
+  deep: { atLeast: 10, topics: 12, rounds: 4, effort: "xhigh", takeaways: 12, minutes: 10 },
 }
 type Mode = (typeof modes)[keyof typeof modes]
 type Worker = { mode: Mode; question: string; lane: Lane; signal: AbortSignal; searchCall?: string; sources: Source[]; error?: string }
@@ -304,7 +304,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
             }, { signal })
             const planned = await think(parent.id, "Research plan", {
               mode, system: planSystem,
-              input: JSON.stringify({ question, max_topics: mode.topics, project_dependencies: await dependencies(ctx.location.directory) }),
+              input: JSON.stringify({ question, min_topics: mode.atLeast, max_topics: mode.topics, project_dependencies: await dependencies(ctx.location.directory) }),
             }, signal)
             const { waves, generic } = await planLanes({ op: "plan", question, answer: planned, limit: mode.topics })
             if (!await allowed(sessionID, waves, signal)) {
