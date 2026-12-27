@@ -9,6 +9,7 @@
   "scripts": {
     "build": "mkdir -p bin && cd core && \"${BLOOD:-$HOME/.blood/bin/blood}\" build team.main -o ../bin/team-core && \"${BLOOD:-$HOME/.blood/bin/blood}\" build swarm.main -o ../bin/research-swarm",
     "test": "cd core && \"${BLOOD:-$HOME/.blood/bin/blood}\" test && \"${BLOOD:-$HOME/.blood/bin/blood}\" lint && cd .. && bun run build && bun test ./test",
+    "test:attacks": "bun test/attacks.ts",
     "typecheck": "tsc --noEmit",
     "report": "bin/team-core report"
   },

@@ -14,34 +14,68 @@ The tracking is written in [Blood](https://github.com/anomalyco/blood). TypeScri
 | **Change notices** | A returning worker is told which of its files changed since it saw them |
 | **`team` tool** | Lists workers: area, how full, which known files changed |
 | **Scoreboard** | One line per task in `.plan/scoreboard.jsonl`: turns, tokens, context, time |
-| **Research swarm** | `/swarm <question>` plans up to six targeted searches, then searches again only for topics left unanswered |
+| **Research swarm** | `/swarm <question>` researches a question on the web and turns it into recommendations you choose from |
 
 ## Research swarm
 
-Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a Web Search provider connected. `/swarm-stop` stops the active run from the same chat and saves completed evidence.
+Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a Web Search provider connected, or [choose other ones](#settings). `/swarm-stop` stops the active run from the same chat and saves completed evidence.
 
-| Command | First pass | Follow-up |
-|---|---|---|
-| `/swarm <question>` | up to 6 topics | up to 2 rounds, 18 searches in total |
-| `/swarm --deep <question>` | up to 12 topics | up to 4 rounds, 60 searches in total |
-| `/swarm --quick <question>` | 1 topic | none |
+| Command | First pass | Follow-up | Full pages |
+|---|---|---|---|
+| `/swarm <question>` | up to 6 topics | up to 2 rounds, 18 searches in total | no |
+| `/swarm --deep <question>` | up to 12 topics | up to 4 rounds, 60 searches in total | up to 3 per search |
+| `/swarm --quick <question>` | 1 topic | none | no |
 
-1. **Plan.** Luna splits the question into distinct topics and writes one search for each. It sees the question and the package names in the project's `package.json`, so a question about "my plugin" can name the right technology. Local packages, the project's own scope and scopes mapped to a private registry in `.npmrc` are left out; a private package on the public npm registry cannot be recognized. If planning fails, generic searches are used and the report says so.
-2. **Search.** Each worker is a normal OpenCode child session that can make one built-in `websearch` call with its assigned query. It then reads bounded excerpts with no tools, picks exact quotes, and marks its topic answered, partial or missing.
-3. **Fill gaps.** Each round gives unanswered topics one more search with a new query, and stops early when nothing is left to fill. `--deep` also looks for a second site behind every answer. The model writing those queries sees topics and fixed coverage labels, never page text, so a hostile page cannot write a query.
-4. **Report.** Blood checks every quote against its source and keeps each distinct excerpt and counts each page once, ignoring tracking parameters, `www` and http/https differences. A tool-free turn adds a short synthesis with numbered references.
+1. **Plan.** The model splits the question into distinct topics. For each it writes one search and a checklist of what the answer must state. It sees the question and the package names in the project's `package.json`, so a question about "my plugin" can name the right technology. Local packages, the project's own scope and scopes mapped to a private registry in `.npmrc` are left out; a private package on the public npm registry cannot be recognized. If planning fails, generic searches are used and the report says so.
+2. **Search and read.** Six topics run at a time. `--deep` also opens the best results and keeps the parts about the topic, without scripts, menus or hidden text. A worker with no tools then picks exact quotes.
+3. **Grade and fill gaps.** A separate worker grades all evidence against the checklists. Each round gives unfinished topics one more search, aimed at what is still missing, and stops early when nothing is left to fill. `--deep` also looks for a second site behind every answer.
+4. **Advise.** Blood checks every quote against its source, keeps each distinct excerpt and counts each page once. An adviser turns the evidence into recommendations: what to do, why, how to check it and how sure it is. If your request is about your own project, it reads the project first.
+5. **You pick.** The chat asks which recommendations it may use, then continues your request with those. Close the question to share none.
 
-Planning, review and synthesis run at `high` reasoning effort, or `xhigh` with `--deep`, which also allows more time and a longer synthesis. The search turn runs at `low` because its query is already chosen. Searches honor the chat's `websearch` permission; if it is set to ask, you see the exact queries before each pass. Queries go to your search provider. Workers never get the originating chat or project instructions. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
+Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). They hold the recommendations, each topic with what is still open, what was searched, and the quotes. Exact quotes establish where a claim came from, not whether it is true.
+
+### Settings
+
+Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "/absolute/path/to/team",
+      "options": {
+        "swarm": {
+          "model": "openai/gpt-6-luna",          // plans, reads and grades
+          "adviser": "openai/gpt-6-luna#xhigh",  // writes the recommendations; same as model if left out
+          "search": ["exa", "parallel"]          // one provider or several, used in turn
+        }
+      }
+    }
+  ]
+}
+```
+
+- **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. Without a variant, OpenAI models run at `high` effort, or `xhigh` with `--deep`; other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model.
+- **Search** without this setting follows OpenCode's own `websearch.provider`. If that is `"random"`, the swarm takes the available providers in turn. Claude's search is always skipped, because it returns a written summary instead of page text.
+- The `coordinator` and `reviewer` agents take their model from OpenCode's own `agents` setting.
+
+### Prompt injection
+
+Web pages can contain text written to hijack a model. No known method reliably detects that, so the swarm assumes a model that reads web text can be fooled and limits what it can do.
+
+- **Workers have no tools.** The models that write search queries never see page text. The grader does, but can only answer with checklist numbers.
+- **The adviser can only read.** It has `read`, `glob` and `grep` inside the project, not the web, a shell or edits. Files that usually hold secrets, such as `.env`, cannot be read, but `grep` can still match lines in them if Git does not ignore them.
+- **You see what the chat gets.** Only the recommendations you pick reach it, exactly as shown and with links removed.
+- **The chat is then locked.** Until your next message, edits, commands, web access, subagents and other plugins' tools need your approval, in this chat and its subagents, even if your rules allow them or you chose "always". A client set to approve everything by itself still does.
+- **Pages come only from the public internet,** over `https`. Addresses on your machine or network are refused.
+
+This does not stop a page from misleading you with bad advice, so check the listed sites. `bun run test:attacks` runs a real OpenCode with a fake model that obeys every injected instruction, and fails if any of it gets through.
+
+Searches and pages honor the chat's `websearch` and `webfetch` permissions; if they are set to ask, you see the exact queries and addresses first. Queries go to your search provider, and the adviser sends project files it reads to its model provider. Workers never get the originating chat or project instructions. Cancelled runs save partial evidence without waking the chat.
 
 ### Rate limits
 
-Without a connected account, search providers allow only a small anonymous quota. Connect one with `/connect`, or set `"websearch": { "provider": "random" }` in `opencode.json` so OpenCode moves a refused search to another provider. That setting applies to every chat, and queries may then go to any available provider. It can pick Claude's search, which counts toward your Claude plan and returns a written summary; the swarm discards those and searches again.
-
-If every provider refuses, the swarm pauses for 60 seconds and retries each refused search once. If that fails, it stops searching, saves what it has and says so.
-
-Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). They list each topic, whether it was answered, and what was searched. "Answered" is a worker's judgment, and exact quotes establish provenance, not whether a source's claims are true.
-
-On completion, the original chat resumes with the user's request, the counts, any topics left open, and a next step chosen from a fixed list. The report path is visible in the notification; the model never receives the raw report or synthesis. The chat acts only within the scope of the original request and its existing permissions. Cancelled runs save partial evidence without waking the chat.
+Without a connected account, search providers allow only a small anonymous quota. Connect one with `/connect`, or use several. A provider that refuses is rested while the others carry on. If all of them refuse, the swarm waits 60 seconds and tries once more, then stops searching, saves what it has and says so.
 
 ## Layout
 
@@ -75,6 +109,7 @@ Open a new chat. Existing chats keep their agent.
 
 ```sh
 bun run test        # blood test and lint, build, then the adapter test
+bun run test:attacks  # prompt-injection tests in an isolated OpenCode, needs `opencode` on PATH
 bun run typecheck
 bun run report /path/to/project/.plan/scoreboard.jsonl
 ```

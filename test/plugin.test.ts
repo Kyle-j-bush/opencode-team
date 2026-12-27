@@ -20,6 +20,8 @@ test("tracks a worker from delegation to a change notice", async () => {
     location: { directory: dir },
     agent: { transform: async () => {} },
     command: { transform: async () => {} },
+    permission: { hook: async () => {} },
+    storage: { scan: async () => ({ entries: [] }) },
     tool: {
       hook: async (name: string, hook: (event: any) => Promise<void>) => {
         const existing = hooks[name]
