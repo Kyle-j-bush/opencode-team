@@ -6,6 +6,7 @@ import { appendFile, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { COORDINATOR, COORDINATOR_PERMISSIONS, REVIEWER, REVIEWER_PERMISSIONS } from "./agents.ts"
+import { registerSwarm } from "./swarm.ts"
 
 const CORE = join(import.meta.dir, "../bin/team-core")
 
@@ -121,6 +122,10 @@ export default Plugin.define({
       })
     })
 
-    return () => stop.abort()
+    const stopSwarm = await registerSwarm(ctx)
+    return async () => {
+      stop.abort()
+      await stopSwarm()
+    }
   },
 })

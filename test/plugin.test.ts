@@ -19,11 +19,22 @@ test("tracks a worker from delegation to a change notice", async () => {
   const stop = (await plugin.setup({
     location: { directory: dir },
     agent: { transform: async () => {} },
+    command: { transform: async () => {} },
     tool: {
-      hook: async (name: string, hook: (event: any) => Promise<void>) => void (hooks[name] = hook),
+      hook: async (name: string, hook: (event: any) => Promise<void>) => {
+        const existing = hooks[name]
+        hooks[name] = async (event) => {
+          await existing?.(event)
+          await hook(event)
+        }
+      },
       transform: async (change: any) => change({ add: (tool: unknown) => (team = tool) }),
     },
-    session: { get: async ({ sessionID }: { sessionID: string }) => sessions[sessionID], context: async () => [step] },
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) => sessions[sessionID],
+      context: async () => [step],
+      hook: async () => {},
+    },
     event: {
       subscribe: async function* () {
         while (true) yield await new Promise((next) => (emit = next))

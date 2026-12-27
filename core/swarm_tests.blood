@@ -1,0 +1,40 @@
+namespace swarm
+
+test "plan contains 24 distinct searches in four waves of six" {
+    let plan = make_plan("History of the halfpenny")
+    let count: u64 = 0
+    assert plan.waves.len() == 4
+    for wave in plan.waves {
+        assert wave.len() == 6
+        for lane in wave {
+            assert lane.id == count
+            assert lane.query.contains("History of the halfpenny")
+            assert lane.query.contains(lane.name)
+            count += 1
+        }
+    }
+    assert count == 24
+}
+
+test "report drops invented quotes, bad citations and duplicate URLs" {
+    let real = "The trial ended before the published deadline."
+    let url = "https://example.org/report"
+    let source = Source { url: url.clone(), title: "Report", text: real.clone() }
+    let quotes: Vec<Quote> = [
+        Quote { source: 0, quote: "This quote does not exist in the evidence." },
+        Quote { source: 1, quote: real.clone() },
+        Quote { source: 0, quote: real.clone() },
+    ]
+    let output = std.json.encode(quotes)
+    let findings: Vec<Finding> = [
+        Finding { lane: "Records", sources: [source.clone()], answer: output.clone(), status: "ok" },
+        Finding { lane: "Duplicate", sources: [source], answer: output, status: "ok" },
+        Finding { lane: "Unavailable", sources: [], answer: "", status: "search failed" },
+    ]
+    let report = make_report("What happened?", findings, false)
+    assert report.split(url).len() == 2
+    assert report.contains(real)
+    assert !report.contains("does not exist")
+    assert report.contains("Duplicate: no new verified excerpts")
+    assert report.contains("Unavailable: search failed")
+}
