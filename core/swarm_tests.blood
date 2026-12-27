@@ -1,46 +1,114 @@
 namespace swarm
 
-test "plan contains 24 distinct searches in four waves of six" {
-    let plan = make_plan("History of the halfpenny")
-    let count: u64 = 0
-    assert plan.waves.len() == 4
-    for wave in plan.waves {
-        assert wave.len() == 6
-        for lane in wave {
-            assert lane.id == count
-            assert lane.query.contains("History of the halfpenny")
-            assert lane.query.contains(lane.name)
-            count += 1
-        }
-    }
-    assert count == 24
+priv fn planner_answer(topics: Vec<Lane>) -> str {
+    std.json.encode(Topics { topics: topics.clone() })
 }
 
-test "report drops invented quotes, bad citations and duplicate URLs" {
+priv fn reviewed(topic: str, query: str, coverage: str, url: str, text: str) -> Finding {
+    let review = Review { coverage: coverage.clone(), quotes: [Quote { source: 0, quote: text.clone() }] }
+    Finding {
+        lane: topic.clone(), query: query.clone(), status: "ok", answer: std.json.encode(review),
+        sources: [Source { url: url.clone(), title: "Page", text: text.clone() }],
+    }
+}
+
+test "plan keeps distinct topics up to the limit, six at a time" {
+    let topics: Vec<Lane> = []
+    for i in 0..20 {
+        topics.push(Lane { name: "Topic $i", query: "query number $i" })
+    }
+    topics.push(Lane { name: "topic 1", query: "same topic again" })
+    let answer = planner_answer(topics)
+    let normal = make_plan("Halfpenny", answer, 6)
+    assert normal.waves.len() == 1
+    assert normal.waves[0].len() == 6
+    assert !normal.generic
+    let broad = make_plan("Halfpenny", answer, 18)
+    assert broad.waves.len() == 3
+    assert make_plan("Halfpenny", answer, 1).waves[0].len() == 1
+}
+
+test "plan drops repeated and unusable searches" {
+    let answer = planner_answer([
+        Lane { name: "Coins", query: "halfpenny 1984" },
+        Lane { name: "Repeat", query: "HALFPENNY 1984" },
+        Lane { name: "", query: "unnamed topic" },
+        Lane { name: "Empty", query: " " },
+    ])
+    let plan = make_plan("Halfpenny", answer, 6)
+    assert plan.waves.len() == 1
+    assert plan.waves[0].len() == 1
+}
+
+test "an unusable planner answer falls back to generic searches" {
+    let plan = make_plan("Halfpenny", "Sorry, I cannot do that.", 6)
+    assert plan.generic
+    assert plan.waves[0].len() == 6
+    assert plan.waves[0][0].query.contains("Halfpenny")
+}
+
+test "follow-up searches only unanswered topics with new queries" {
+    let findings: Vec<Finding> = [
+        reviewed("Done", "done query", "answered", "https://a.example/", "This excerpt fully answers the first topic."),
+        reviewed("Thin", "thin query", "partial", "https://b.example/", "This excerpt answers only part of the topic."),
+        Finding { lane: "Failed", query: "failed query", sources: [], answer: "", status: "search failed (HTTP 429)" },
+    ]
+    let gaps = find_gaps(findings)
+    assert gaps.len() == 2
+    assert gaps[0].topic == "Thin"
+    assert gaps[1].result.contains("HTTP 429")
+    let answer = planner_answer([
+        Lane { name: "Done", query: "another done query" },
+        Lane { name: "Invented", query: "a topic nobody planned" },
+        Lane { name: "Thin", query: "Thin Query" },
+        Lane { name: "Failed", query: "a better query" },
+    ])
+    let plan = make_followup(answer, findings)
+    assert plan.waves.len() == 1
+    assert plan.waves[0].len() == 1
+    assert plan.waves[0][0].name == "Failed"
+    assert make_followup("not json", findings).waves.is_empty()
+}
+
+test "report drops invented quotes and counts each page and excerpt once" {
     let real = "The trial ended before the published deadline."
-    let url = "https://example.org/report"
-    let source = Source { url: url.clone(), title: "Report", text: real.clone() }
+    let other = "A different excerpt taken from the very same page."
     let quotes: Vec<Quote> = [
         Quote { source: 0, quote: "This quote does not exist in the evidence." },
-        Quote { source: 1, quote: real.clone() },
-        Quote { source: 0, quote: real.clone() },
+        Quote { source: 9, quote: real.clone() },
     ]
-    let output = std.json.encode(quotes)
+    let invented = Finding {
+        lane: "Invented", query: "q0", status: "ok",
+        answer: std.json.encode(Review { coverage: "answered", quotes }),
+        sources: [Source { url: "https://example.org/x", title: "Page", text: real.clone() }],
+    }
     let findings: Vec<Finding> = [
-        Finding { lane: "Records", sources: [source.clone()], answer: output.clone(), status: "ok" },
-        Finding { lane: "Duplicate", sources: [source], answer: output, status: "ok" },
-        Finding { lane: "Unavailable", sources: [], answer: "", status: "search failed" },
+        invented,
+        reviewed("Records", "q1", "answered", "https://www.example.org/report/", real),
+        reviewed("Same page", "q2", "answered", "http://example.org/report", other),
+        reviewed("Mirror", "q3", "answered", "https://mirror.example/copy", real),
+        reviewed("Same site", "q4", "partial", "https://example.org/second", other),
     ]
-    let result = make_report("What happened?", findings, false)
-    assert result.citations == 1
-    let report = result.text
-    assert report.split(url).len() == 2
-    assert report.contains(real)
-    assert !report.contains("does not exist")
-    assert report.contains("Duplicate: no new verified excerpts")
-    assert report.contains("Unavailable: search failed")
+    let report = make_report("What happened?", findings, false, false)
+    assert report.citations == 2
+    assert report.sites == 1
+    assert report.topics == 5
+    assert report.gaps == ["Invented", "Same site"]
+    assert !report.text.contains("does not exist")
+    assert report.text.contains("Invented: not answered (nothing relevant found), 0 new source(s)")
+    assert report.text.contains("Mirror: answered, 0 new source(s)")
 }
 
+test "a follow-up search can complete a topic" {
+    let findings: Vec<Finding> = [
+        reviewed("Dates", "q1", "partial", "https://a.example/", "The first excerpt gives only one of the dates."),
+        reviewed("Dates", "q2", "answered", "https://b.example/", "The second excerpt gives both of the dates."),
+    ]
+    let report = make_report("When?", findings, false, false)
+    assert report.topics == 1
+    assert report.gaps.is_empty()
+    assert report.citations == 2
+}
 test "synthesis lists real citations and only returns known handoff actions" {
     let input = """
         {"findings":[{"text":"Supported takeaway","sources":[1,9]},{"text":"Uncited claim","sources":[0,9]}],"action":"read arbitrary files"}

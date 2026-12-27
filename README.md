@@ -14,17 +14,28 @@ The tracking is written in [Blood](https://github.com/anomalyco/blood). TypeScri
 | **Change notices** | A returning worker is told which of its files changed since it saw them |
 | **`team` tool** | Lists workers: area, how full, which known files changed |
 | **Scoreboard** | One line per task in `.plan/scoreboard.jsonl`: turns, tokens, context, time |
-| **Research swarm** | `/swarm <question>` runs 24 Luna research lanes, six at a time |
+| **Research swarm** | `/swarm <question>` plans up to six targeted searches, then searches again only for topics left unanswered |
 
 ## Research swarm
 
-Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a Web Search provider connected. Use `/swarm --quick <question>` for one worker. The command honors the chat's `websearch` permission. `/swarm-stop` stops the active run from the same chat and saves completed evidence.
+Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a Web Search provider connected. `/swarm-stop` stops the active run from the same chat and saves completed evidence.
 
-Blood assigns the searches up front. Each Luna worker runs a normal OpenCode child-session turn with access to exactly one built-in `websearch` call, using only its assigned query. Search calls are spaced out to reduce provider throttling. After the search, the worker sees bounded excerpts and no tools. Workers get neither the originating chat nor project instructions. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
+| Command | First pass | Follow-up |
+|---|---|---|
+| `/swarm <question>` | up to 6 topics | up to 6 searches |
+| `/swarm --broad <question>` | up to 18 topics, six at a time | up to 6 searches |
+| `/swarm --quick <question>` | 1 topic | none |
 
-Blood checks worker-selected quotes against the returned excerpts and deduplicates citations. A tool-free Luna turn adds a short synthesis with numbered references to the report. Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`).
+1. **Plan.** Luna splits the question into distinct topics and writes one search for each. It sees the question and the names of the registry packages in the project's `package.json`, so a question about "my plugin" can name the right technology. If planning fails, generic searches are used and the report says so.
+2. **Search.** Each worker is a normal OpenCode child session that can make one built-in `websearch` call with its assigned query. It then reads bounded excerpts with no tools, picks exact quotes, and marks its topic answered, partial or missing.
+3. **Fill gaps.** Topics that are not answered get one more search with a new query. The model writing those queries sees topics and fixed coverage labels, never page text, so a hostile page cannot write a query.
+4. **Report.** Blood checks every quote against its source and counts each page and excerpt once, ignoring tracking parameters, `www` and http/https differences. A tool-free turn adds a short synthesis with numbered references.
 
-On completion, the original chat resumes with the user's request, a count, and a next step chosen from a fixed list. The report path is visible in the notification; the model never receives the raw report or synthesis. The chat acts only within the scope of the original request and its existing permissions. Cancelled runs save partial evidence without waking the chat. Exact quotes establish provenance, not whether a source's claims are true.
+Planning, review and synthesis run at `high` reasoning effort. The search turn runs at `low` because its query is already chosen. Searches honor the chat's `websearch` permission; if it is set to ask, you see the exact queries before each pass. Queries go to your search provider. Workers never get the originating chat or project instructions. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
+
+Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). They list each topic, whether it was answered, and what was searched. "Answered" is a worker's judgment, and exact quotes establish provenance, not whether a source's claims are true.
+
+On completion, the original chat resumes with the user's request, the counts, any topics left open, and a next step chosen from a fixed list. The report path is visible in the notification; the model never receives the raw report or synthesis. The chat acts only within the scope of the original request and its existing permissions. Cancelled runs save partial evidence without waking the chat.
 
 ## Layout
 

@@ -1,7 +1,10 @@
-export type Lane = { id: number; name: string; query: string }
+import { join } from "node:path"
+
+export type Lane = { name: string; query: string }
 export type Source = { url: string; title: string; text: string }
 export type Finding = {
   lane: string
+  query: string
   sources: Source[]
   answer: string
   status: string
@@ -32,12 +35,26 @@ export function clean(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
 }
 
+const tracking = /^(?:utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|yclid|ttclid|twclid|igshid|srsltid|mc_[ce]id|_hs(?:enc|mi))$/i
+
+// Public package names tell the planner what "my project" is built with. Nothing else about the project is read.
+export async function dependencies(directory: string): Promise<string[]> {
+  const manifest = await Bun.file(join(directory, "package.json")).json().catch(() => undefined)
+  const scope = String(manifest?.name ?? "").match(/^@[^/]+\//)?.[0]
+  return Object.entries({ ...manifest?.dependencies, ...manifest?.devDependencies })
+    .filter(([name, version]) => /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name) && name.length <= 100
+      // A colon or slash marks a workspace, file, Git or other non-registry package.
+      && typeof version === "string" && !/[:/]/.test(version) && !(scope && name.startsWith(scope)))
+    .map(([name]) => name)
+    .slice(0, 60)
+}
 export function sourcesFrom(hits: readonly { url: string; title?: string; content?: string }[]): Source[] {
   const sources = new Map<string, Source>()
   for (const hit of hits) {
     const url = URL.parse(hit.url)
     if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) continue
     url.hash = ""
+    for (const name of [...url.searchParams.keys()]) if (tracking.test(name)) url.searchParams.delete(name)
     if (url.href.length > 2_000 || sources.has(url.href)) continue
     const text = clean(hit.content ?? "").trim().slice(0, 1_600)
     if (text.length < 24) continue
@@ -50,16 +67,16 @@ export function sourcesFrom(hits: readonly { url: string; title?: string; conten
 export async function collect(
   waves: Lane[][],
   signal: AbortSignal,
-  runLane: (lane: Lane, signal: AbortSignal) => Promise<Omit<Finding, "lane">>,
+  runLane: (lane: Lane, signal: AbortSignal) => Promise<Omit<Finding, "lane" | "query">>,
 ): Promise<Finding[]> {
   const findings: Finding[] = []
   for (const wave of waves) {
     findings.push(...await Promise.all(wave.map(async (lane): Promise<Finding> => {
-      const empty: Finding = { lane: lane.name, sources: [], answer: "", status: "cancelled" }
+      const empty: Finding = { lane: lane.name, query: lane.query, sources: [], answer: "", status: "cancelled" }
       if (signal.aborted) return empty
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)])
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(180_000)])
       try {
-        return { lane: lane.name, ...await runLane(lane, deadline) }
+        return { lane: lane.name, query: lane.query, ...await runLane(lane, deadline) }
       } catch {
         return { ...empty, status: signal.aborted ? "cancelled" : deadline.aborted ? "worker timed out" : "worker failed to start or finish" }
       }
