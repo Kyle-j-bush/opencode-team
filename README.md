@@ -1,6 +1,6 @@
-# team
+# opencode-team
 
-An OpenCode plugin that keeps a team of specialist workers for one long-running chat.
+An independent OpenCode plugin that keeps a team of specialist workers for one long-running chat. This project is not affiliated with or endorsed by Anomaly or the OpenCode project.
 
 You talk to a `coordinator`. It reuses workers by area, so each one builds up knowledge.
 
@@ -14,10 +14,19 @@ The tracking is written in [Blood](https://github.com/anomalyco/blood). TypeScri
 | **Change notices** | A returning worker is told which of its files changed since it saw them |
 | **`team` tool** | Lists workers: area, how full, which known files changed |
 | **Scoreboard** | One line per task in `.plan/scoreboard.jsonl`: turns, tokens, context, time |
+| **Research swarm** | `/swarm <question>` runs 24 Luna research lanes, six at a time |
+
+## Research swarm
+
+Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a Web Search provider connected. The command honors the chat's `websearch` permission. `/swarm-stop` stops the active run from the same chat and saves completed evidence.
+
+Blood assigns the searches up front. The plugin runs them through OpenCode Web Search and gives each Luna child only its search excerpts, with zero tools and no access to the originating chat or project instructions. It never lets a worker pick a new query, open a browser, or follow an arbitrary URL. Use a search provider that returns page excerpts; link-only results cannot be reviewed.
+
+Blood checks worker-selected quotes against the returned excerpts, deduplicates citations, and writes an extractive report with coverage and failures. Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). The invoking chat receives the report path, never the evidence or the workers' text. A source can still mislead a worker about what is relevant or make false claims; exact quotes provide provenance, not verification of the claims themselves.
 
 ## Layout
 
-- `core/`: Blood. Worker state, change detection, notices and the scoreboard. Builds to `bin/team-core`.
+- `core/`: Blood. Team state and the scoreboard build to `bin/team-core`; swarm planning and evidence validation build to `bin/research-swarm`.
 - `src/`: the OpenCode adapter and the agent prompts.
 
 The adapter runs `team-core` once per event, passing JSON in and out (about 2.5 ms).

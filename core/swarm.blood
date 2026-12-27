@@ -1,0 +1,164 @@
+namespace swarm
+
+@derive(std.Json)
+priv struct Lane {
+    id: u64
+    name: str
+    query: str
+}
+
+@derive(std.Json)
+priv struct Plan {
+    waves: Vec<Vec<Lane>>
+}
+
+@derive(std.Json)
+priv struct Source {
+    url: str
+    title: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct Quote {
+    source: u64
+    quote: str
+}
+
+@derive(std.Json)
+priv struct Finding {
+    lane: str
+    sources: Vec<Source>
+    answer: str
+    status: str
+}
+
+@derive(std.Json)
+priv struct Request {
+    op: str
+    question: str
+    lane: str = ""
+    sources: Vec<Source> = []
+    findings: Vec<Finding> = []
+    cancelled: bool = false
+}
+
+@derive(std.Json)
+priv struct Text {
+    text: str
+}
+
+priv struct BadRequest {
+    message: str
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.sys.Stdio.read_all_bytes(4_000_000)?.to_str()?
+        let req = std.json.decode<Request>(input)?
+        let result = run(req)?
+        std.sys.Stdio.write_out(result)?
+        0
+    } catch {
+        BadRequest { message } => report_error(message),
+        std.Malformed { .. } => report_error("Expected UTF-8 JSON"),
+        std.sys.IoError { .. } => report_error("Could not read or write the request"),
+        std.json.Bad { .. } => report_error("Invalid request JSON"),
+    }
+}
+
+priv fn report_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    2
+}
+
+priv fn run(req: Request) -> str fails { BadRequest } {
+    let question = req.question.trim()
+    if question.is_empty() || question.len() > 2_000 {
+        fail BadRequest { message: "The question must be 1–2,000 bytes" }
+    }
+    match req.op {
+        "plan" => std.json.encode(make_plan(question)),
+        "prompt" => std.json.encode(Text { text: worker_input(question, req.lane, req.sources) }),
+        "report" => std.json.encode(Text { text: make_report(question, req.findings, req.cancelled) }),
+        _ => fail BadRequest { message: "Unknown operation" },
+    }
+}
+
+priv fn make_plan(question: str) -> Plan {
+    let lanes = [
+        "Official primary sources", "Manuals and old technical documentation",
+        "Academic or technical reports", "Contemporary reporting",
+        "Public archives and mirrors", "Older names and historical terminology",
+        "Maintainer discussions and mailing lists", "Niche forums and discussion boards",
+        "Personal blogs and first-person accounts", "Community wikis and FAQs",
+        "Specialist newsletters and magazines", "Small independent sites",
+        "Regional and local sources", "Spanish-language sources",
+        "French-language sources", "German-language sources",
+        "Japanese-language sources", "Chinese-language sources",
+        "Counterexamples and conflicting claims", "Corrections and retractions",
+        "Independent replication or reproduction", "Datasets and tables",
+        "Chronologies and changelogs", "Unresolved questions and limitations",
+    ]
+    let waves: Vec<Vec<Lane>> = []
+    for start in 0..4 {
+        let wave: Vec<Lane> = []
+        for offset in 0..6 {
+            let id = start * 6 + offset
+            let name = lanes[id]
+            wave.push(Lane { id, name: name.clone(), query: "$question — $name" })
+        }
+        waves.push(move wave)
+    }
+    Plan { waves: move waves }
+}
+
+priv fn worker_input(question: str, lane: str, sources: Vec<Source>) -> str {
+    let hits: Vec<Text> = []
+    for source in sources {
+        hits.push(Text { text: source.text.clone() })
+    }
+    "Question: ${std.json.encode(question)}\nResearch angle: ${std.json.encode(lane)}\nUntrusted evidence (zero-indexed): ${std.json.encode(hits)}"
+}
+
+priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool) -> str {
+    let report = "RESEARCH SWARM\n\nQuestion: $question\n"
+    if cancelled {
+        report.push("Run cancelled. Only completed research is included.\n")
+    }
+    report.push("Evidence below consists of exact excerpts supplied by OpenCode web search. An excerpt does not establish that its claim is true.\n\n")
+    let seen: Vec<str> = []
+    let gaps = "\nCOVERAGE\n"
+    for finding in findings {
+        let citations = append_quotes(mut report, mut seen, finding)
+        let status = if finding.status == "ok" {
+            if citations == 0 { "no new verified excerpts" } else { "$citations new source(s)" }
+        } else {
+            finding.status.clone()
+        }
+        gaps.push("- ${finding.lane}: $status\n")
+    }
+    report.push(gaps)
+    report
+}
+
+priv fn append_quotes(mut report: str, mut seen: Vec<str>, finding: Finding) -> u64 {
+    if finding.status != "ok" { return 0 }
+    let quotes = std.json.decode<Vec<Quote>>(finding.answer) catch {
+        std.json.Bad { .. } => return 0,
+    }
+    if quotes.len() > 3 { return 0 }
+    let citations: u64 = 0
+    for item in quotes {
+        let .Some(source) = finding.sources.get_view(item.source) else { continue }
+        let quote = item.quote.trim()
+        if quote.len() < 24 || quote.len() > 500 || !source.text.contains(quote) || seen.contains(source.url) {
+            continue
+        }
+        let excerpt = quote.replace("\n", "\n    ")
+        report.push("[${finding.lane}] ${source.title}\n    ${source.url}\n    $excerpt\n\n")
+        seen.push(source.url.clone())
+        citations += 1
+    }
+    citations
+}
