@@ -1,0 +1,148 @@
+/// What each worker has seen, and what has changed since.
+namespace team
+
+/// One delegation, from launch to the end of the worker's turn.
+@derive(Copy, std.Json)
+pub struct Task {
+    pub startedAt: i64
+    /// Only messages created at or after this (epoch ms) belong to the task.
+    pub since: i64
+    pub resumed: bool
+    pub changed: u64
+}
+
+/// Noted when a worker is about to be resumed, read when the delegation is confirmed.
+@derive(Copy, std.Json)
+pub struct Pending {
+    pub at: i64
+    pub changed: u64
+}
+
+@derive(std.Json)
+pub struct Worker {
+    pub id: str
+    pub parent: str
+    pub area: str = ""
+    pub agent: str = ""
+    /// Absolute path to the content hash the worker last saw. "" means there was no file.
+    pub files: Map<str, str> = Map.new()
+    pub written: Vec<str> = []
+    pub context: u64 = 0
+    pub lastActive: i64 = 0
+    pub pending: Option<Pending> = .None
+    pub task: Option<Task> = .None
+}
+
+/// A file a tool call read or changed, as the tool was given it.
+pub struct Touch {
+    pub tool: str
+    pub path: str
+}
+
+pub fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { return s }
+    ""
+}
+
+fn add_touches(mut out: Vec<Touch>, tool: str, input: std.json.Value) {
+    if tool == "read" || tool == "edit" || tool == "write" {
+        let path = text_of(input, "path")
+        if !path.is_empty() { out.push(Touch { tool: tool.clone(), path }) }
+    } else if tool == "patch" {
+        for line in text_of(input, "patchText").lines() {
+            for marker in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
+                if line.starts_with(marker) {
+                    out.push(Touch { tool: tool.clone(), path: line[marker.len()..].trim() })
+                }
+            }
+        }
+    }
+}
+
+/// The files behind one tool call, given as {tool, input, metadata}. A Code Mode script lists its own calls in
+/// the result metadata, which is the only place Bun.file and Bun.write show up.
+pub fn touches(call: std.json.Value) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    let tool = text_of(call, "tool")
+    if tool != "execute" {
+        if call.get_view("input") is .Some(input) { add_touches(mut out, tool, input) }
+    } else if call.get_view("metadata") is .Some(metadata) && metadata.get_view("toolCalls") is .Some(calls) {
+        for i in 0..calls.len() {
+            let .Some(inner) = calls.at_view(i) else { break }
+            let status = text_of(inner, "status")
+            if !status.is_empty() && status != "completed" { continue }
+            if inner.get_view("input") is .Some(input) { add_touches(mut out, text_of(inner, "tool"), input) }
+        }
+    }
+    out
+}
+
+fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some(st.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The content hash of a file, or "" when there is no readable file there.
+pub fn hash_file(path: str) -> str needs { std.sys.Fs } {
+    if !(kind_of(path) is .Some(.File)) { return "" }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = read else { return "" }
+    "${std.hash.xxh64(bytes.view_of(), 0)}"
+}
+
+fn ignored(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".git" || part == ".plan" || part == "node_modules" { return true }
+    }
+    false
+}
+
+pub fn remember(mut w: Worker, seen: Vec<Touch>, cwd: str) needs { std.sys.Fs } {
+    for touch in seen {
+        let path = std.path.normalize(std.path.join(cwd, touch.path))
+        if ignored(path) || kind_of(path) is .Some(.Dir) { continue }
+        w.files.insert(path.clone(), hash_file(path))
+        if touch.tool != "read" && !w.written.contains(path) { w.written.push(path.clone()) }
+    }
+}
+
+/// At the end of a turn, take in what the worker's own shell commands did to files it had edited.
+pub fn settle(mut w: Worker) needs { std.sys.Fs } {
+    for path in w.written {
+        w.files.insert(path.clone(), hash_file(path))
+    }
+}
+
+pub fn changed_files(w: Worker) -> Vec<str> needs { std.sys.Fs } {
+    let changed: Vec<str> = []
+    for path in w.files.keys_view() {
+        if w.files.get_view(path) is .Some(seen) && hash_file(path) != seen { changed.push(path.clone()) }
+    }
+    changed
+}
+
+pub fn short_path(root: str, path: str) -> str {
+    let rel = std.path.relative(root, path)
+    if rel == ".." || rel.starts_with("../") { path.clone() } else { rel }
+}
+
+const LISTED: u64 = 20
+
+/// What a returning worker is told, or "" when nothing moved.
+pub fn notice(changed: Vec<str>, root: str) -> str needs { std.sys.Fs } {
+    if changed.is_empty() { return "" }
+    let names: Vec<str> = []
+    for path in changed {
+        if names.len() == LISTED { break }
+        let name = short_path(root, path)
+        if hash_file(path).is_empty() { name.push(" (deleted)") }
+        names.push(name)
+    }
+    let list = std.text.join(names, ", ")
+    if changed.len() > LISTED { list.push(" and ${changed.len() - LISTED} more") }
+    "Team notice: these files changed since you last saw them: $list. Re-read what you need before relying on memory, and keep changes you did not make."
+}

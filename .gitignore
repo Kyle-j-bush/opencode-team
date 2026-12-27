@@ -1,3 +1,5 @@
 node_modules/
 .plan/
 .DS_Store
+bin/
+.blood/
