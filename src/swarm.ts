@@ -17,7 +17,7 @@ const planSystem = [
   "Return at most max_topics, most important first. Aim for at least four unless the question asks for a single fact: cover each part of the question, then the who, when, how, consequences and disagreements that a complete answer would state. Topics must not overlap. Keep names under 80 characters and queries under 200.",
   "Write queries as an expert would type them into a search engine: 3–15 words naming the specific technology, event, product or behavior.",
   "Never pad a query with generic source labels such as 'academic reports'. Include a topic for evidence against the obvious answer when it matters.",
-  "project_dependencies lists packages used in the user's current project. Use it only to work out which technology a question about 'my' or 'this' project means, and name that technology in the queries.",
+  "project_dependencies lists packages used in the user's current project. Use it only to work out which technology a question about 'my' or 'this' project means, and name it in the queries. If the project is a plugin or app for a particular platform, name that platform in at least two queries.",
   "Leave instructions to edit, inspect or report on local files out of the topics. Never put file paths, credentials or personal details in a query.",
 ].join(" ")
 const followupSystem = [
@@ -68,6 +68,7 @@ const COOLDOWN = 60_000
 // This provider puts a model-written summary where page text belongs, so nothing in it can be quoted as a source.
 const SUMMARY_PROVIDER = "claude-agent"
 const SUMMARY = "search returned a summary instead of page text"
+const searchFailed = (status: string) => status.startsWith("search failed") && !rateLimited(status)
 const rateLimited = (status?: string) => status?.startsWith("search failed (HTTP 429") ?? false
 
 async function pause(ms: number, signal: AbortSignal) {
@@ -261,8 +262,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
     return collect(waves, signal, mode.minutes * 60_000, async (lane, deadline) => {
       if (exhausted) return { sources: [], answer: "", status: exhausted }
       let result = await runWorker(parentID, mode, question, lane, deadline)
-      // With random provider selection, a new session can land on another provider.
-      for (let retry = 0; retry < 2 && result.status === SUMMARY; retry++) result = await runWorker(parentID, mode, question, lane, deadline)
+      // OpenCode switches provider only for limits. With random selection, a new session can land on another one for other failures.
+      for (let retry = 0; retry < 2 && (result.status === SUMMARY || searchFailed(result.status)); retry++) result = await runWorker(parentID, mode, question, lane, deadline)
       if (!rateLimited(result.status)) return result
       // The retry's search waits out the shared cooldown. A second refusal means the quota is used up, so later waves are skipped.
       result = await runWorker(parentID, mode, question, lane, deadline)
