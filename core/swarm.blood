@@ -41,6 +41,8 @@ priv struct Request {
     sources: Vec<Source> = []
     findings: Vec<Finding> = []
     cancelled: bool = false
+    synthesis: str = ""
+    citations: u64 = 0
 }
 
 @derive(std.Json)
@@ -52,6 +54,25 @@ priv struct Text {
 priv struct Report {
     text: str
     citations: u64
+    evidence: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Claim {
+    text: str
+    sources: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct Synthesis {
+    findings: Vec<Claim>
+    action: str
+}
+
+@derive(std.Json)
+priv struct Handoff {
+    text: str = ""
+    action: str = ""
 }
 
 priv struct BadRequest {
@@ -87,6 +108,7 @@ priv fn run(req: Request) -> str fails { BadRequest } {
         "plan" => std.json.encode(make_plan(question)),
         "prompt" => std.json.encode(Text { text: worker_input(question, req.lane, req.sources) }),
         "report" => std.json.encode(make_report(question, req.findings, req.cancelled)),
+        "synthesis" => std.json.encode(format_synthesis(req.synthesis, req.citations)),
         _ => fail BadRequest { message: "Unknown operation" },
     }
 }
@@ -134,9 +156,10 @@ priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool) -> R
     }
     report.push("Evidence below consists of exact excerpts supplied by OpenCode web search. An excerpt does not establish that its claim is true.\n\n")
     let seen: Vec<str> = []
+    let evidence: Vec<str> = []
     let gaps = "\nCOVERAGE\n"
     for finding in findings {
-        let citations = append_quotes(mut report, mut seen, finding)
+        let citations = append_quotes(mut report, mut seen, mut evidence, finding)
         let status = if finding.status == "ok" {
             if citations == 0 { "no new verified excerpts" } else { "$citations new source(s)" }
         } else {
@@ -148,10 +171,10 @@ priv fn make_report(question: str, findings: Vec<Finding>, cancelled: bool) -> R
         report.push("No verifiable quotes were returned. See lane statuses below.\n")
     }
     report.push(gaps)
-    Report { text: move report, citations: seen.len() }
+    Report { text: move report, citations: seen.len(), evidence: move evidence }
 }
 
-priv fn append_quotes(mut report: str, mut seen: Vec<str>, finding: Finding) -> u64 {
+priv fn append_quotes(mut report: str, mut seen: Vec<str>, mut evidence: Vec<str>, finding: Finding) -> u64 {
     if finding.status != "ok" { return 0 }
     let quotes = std.json.decode<Vec<Quote>>(finding.answer) catch {
         std.json.Bad { .. } => return 0,
@@ -165,9 +188,42 @@ priv fn append_quotes(mut report: str, mut seen: Vec<str>, finding: Finding) -> 
             continue
         }
         let excerpt = quote.replace("\n", "\n    ")
-        report.push("[${finding.lane}] ${source.title}\n    ${source.url}\n    $excerpt\n\n")
+        let citation = seen.len() + 1
+        report.push("[$citation] [${finding.lane}] ${source.title}\n    ${source.url}\n    $excerpt\n\n")
         seen.push(source.url.clone())
+        evidence.push(quote.clone())
         citations += 1
     }
     citations
+}
+
+priv fn format_synthesis(input: str, citations: u64) -> Handoff {
+    let synthesis = std.json.decode<Synthesis>(input) catch {
+        std.json.Bad { .. } => return Handoff {},
+    }
+    if synthesis.findings.len() > 5 { return Handoff {} }
+    let text = ""
+    for finding in synthesis.findings {
+        let claim = finding.text.trim()
+        if claim.is_empty() || claim.len() > 600 || finding.sources.is_empty() || finding.sources.len() > 4 {
+            continue
+        }
+        let refs = ""
+        for source in finding.sources {
+            if source > 0 && source <= citations {
+                refs.push(" [$source]")
+            }
+        }
+        if !refs.is_empty() {
+            text.push("- ${claim.replace("\n", " ")}$refs\n")
+        }
+    }
+    if text.is_empty() { return Handoff {} }
+    let action = match synthesis.action {
+        "inspect_project" => "inspect_project",
+        "compare_options" => "compare_options",
+        "verify_claims" => "verify_claims",
+        _ => "",
+    }
+    Handoff { text: move text, action: move action }
 }
