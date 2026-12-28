@@ -22,6 +22,9 @@ const adviserPermissions = [
   ...secrets.map((resource) => ({ action: "read", resource, effect: "deny" as const })),
 ]
 const redirectKey = `swarm-redirect-${crypto.randomUUID()}`
+// Folder names count too, but only inside the project: a project may itself live in a folder called "secret".
+const isSecret = (root: string, path: string) => relative(root, resolve(root, path)).toLowerCase().split(sep)
+  .some((part) => secrets.some((glob) => new Bun.Glob(glob).match(part)))
 export const isSwarmAgent = (agent?: string) => agent === ROOT || agent === WORKER || agent === ADVISER
 const planSystem = [
   "Plan web searches for the user's research question.",
@@ -84,21 +87,20 @@ const modes = {
   deep: { atLeast: 10, topics: 12, rounds: 4, pages: 3, effort: "xhigh", items: 10, minutes: 10 },
 }
 type Mode = (typeof modes)[keyof typeof modes]
-type Step = { mode: Mode; model: Model; system: string; input: string; files?: boolean }
+type Step = { mode: Mode; model: Model; system: string; input: string; /** The project folder the adviser may read. */ files?: string }
 type Plan = { lanes: Lane[]; generic: boolean; kind: string }
 type Report = { text: string; citations: number; pages: number; sites: number; topics: number; gaps: string[]; evidence: object[] }
 type Item = { title: string; what: string; why: string; check: string; confidence: string; sites: string[] }
 
-// Shared across locations on this server, since the providers count all of them together.
+// Kept between runs, so a provider that refused lately stays rested.
 const searcher = createSearcher()
+// Each location loads its own copy of this file. Moving a chat moves its running workers with it, and the new location's
+// copy must know them, so the list lives outside the file.
+const shared = globalThis as { [key: symbol]: Map<string, Step> | undefined }
+const steps = shared[Symbol.for("opencode-team/swarm-steps")] ??= new Map<string, Step>()
 
 export async function registerSwarm(ctx: Plugin.Context) {
-  const location = { directory: ctx.location.directory }
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode", "research-swarm")
-  const steps = new Map<string, Step>()
-  // Folder names count too, but only inside the project: a project may itself live in a folder called "secret".
-  const isSecret = (path: string) => relative(location.directory, resolve(location.directory, path)).toLowerCase().split(sep)
-    .some((part) => secrets.some((glob) => new Bun.Glob(glob).match(part)))
   const lock = await approvalLock(ctx)
   const shutdown = new AbortController()
   let running: { owner: string; stop: AbortController; done?: Promise<void> } | undefined
@@ -126,12 +128,20 @@ export async function registerSwarm(ctx: Plugin.Context) {
     const step = steps.get(event.sessionID)
     if (!step && !isSwarmAgent(event.agent)) return
     if (!step?.files || event.codemode || !fileTools.includes(event.tool)) throw new Error("Research workers cannot use this tool.")
+    // Workers start in the folder the chat last changed to, and permissions name files relative to that. So pin every
+    // path to the project before OpenCode reads it.
+    const input = event.input as { path?: string }
+    const path = resolve(step.files, input.path ?? ".")
+    if (path !== step.files && !path.startsWith(step.files + sep)) throw new Error("Only files inside the project can be read.")
+    if (isSecret(step.files, path)) throw new Error("This file may hold secrets and cannot be read.")
+    event.input = { ...input, path }
   })
   // A search with an explicit path or pattern also looks inside ignored files, and its permission does not name them.
   await ctx.tool.hook("execute.after", (event) => {
-    if (!steps.get(event.sessionID)?.files || event.tool !== "grep" || event.status !== "completed") return
+    const root = steps.get(event.sessionID)?.files
+    if (!root || event.tool !== "grep" || event.status !== "completed") return
     const matches = (event.result.output ?? []) as { entry: { path: string }; line: number; text: string }[]
-    const output = matches.filter((match) => !isSecret(match.entry.path))
+    const output = matches.filter((match) => !isSecret(root, match.entry.path))
     event.result = { output, content: output.map((match) => `${match.entry.path}:${match.line}: ${match.text}`).join("\n") || "No matches found" }
   })
   await ctx.permission.hook("evaluate", (event) => {
@@ -140,8 +150,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
     const redirect = event.metadata?.[redirectKey]
     if (redirect && event.effect === "ask") event.effect = redirect === "same site" ? "allow" : "deny"
     if (!isSwarmAgent(event.agent) && !steps.has(event.sessionID)) return
-    const secret = event.action === "read" && event.resources.some(isSecret)
-    if (secret || !steps.get(event.sessionID)?.files || !fileTools.includes(event.action)) event.effect = "deny"
+    const root = steps.get(event.sessionID)?.files
+    if (!root || !fileTools.includes(event.action) || event.action === "read" && event.resources.some((path) => isSecret(root, path))) event.effect = "deny"
   })
   await ctx.session.hook("context", (event) => {
     const step = steps.get(event.sessionID)
@@ -186,9 +196,11 @@ export async function registerSwarm(ctx: Plugin.Context) {
     })
   }
 
-  // Fixed text and numbers only, since the chat's model sees these lines too. A lost one must not stop the run.
+  // Fixed text and numbers only, since the chat's model sees these lines too. A busy chat gets none: OpenCode would give
+  // the line a model turn of its own, even right after the user pressed stop. A lost line must not stop the run.
   const progress = async (sessionID: SessionID, text: string, signal: AbortSignal) => {
-    if (!signal.aborted) await notice(sessionID, text).catch(() => {})
+    const idle = await ctx.session.wait({ sessionID }, { signal: AbortSignal.any([signal, AbortSignal.timeout(300)]) }).then(() => true, () => false)
+    if (idle && !signal.aborted) await notice(sessionID, text).catch(() => {})
   }
 
   // One model session per step. Only the adviser gets tools. A failure returns an empty answer, which the Blood core
@@ -210,7 +222,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
       }, { signal: deadline })
       await ctx.session.prompt({ sessionID, text: "Run the assigned research step." }, { signal: deadline })
       await ctx.session.wait({ sessionID }, { signal: deadline })
-      // The user pressed stop on this worker, or on the chat. Without this the next worker would start in its place.
+      // The user pressed stop on this worker. Without this the next one would start in its place.
       if ((await ctx.session.get({ sessionID }, { signal: deadline })).outcome === "interrupted") running?.stop.abort()
       const transcript = await ctx.session.context({ sessionID }, { signal: deadline })
       const last = transcript.findLast((message) => message.type === "assistant")
@@ -361,7 +373,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
           run.done = (async () => {
             // Under the chat, so that OpenCode lists the running workers there with their own stop buttons.
             const parent = await ctx.session.create({
-              parentID: sessionID, agent: ROOT, title: "Research swarm", location, permissions,
+              parentID: sessionID, agent: ROOT, title: "Research swarm", metadata: {}, permissions,
             }, { signal })
             const { answer: planned } = await think(parent.id, "Research plan", {
               mode, model: settings.model, system: planSystem,
@@ -418,7 +430,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
             if (result.citations) await progress(sessionID, "Writing recommendations.", signal)
             // Losing the recommendations must not lose the evidence, so one unusable answer is retried.
             for (let attempt = 0; attempt < 2 && result.citations && !brief.items.length && !signal.aborted; attempt++) {
-              const files = kind === "project"
+              const files = kind === "project" ? ctx.location.directory : undefined
               const { answer } = await think(parent.id, "Research advice", {
                 mode, model: settings.adviser, files, system: files ? `${adviceSystem} ${projectAdvice}` : adviceSystem,
                 input: JSON.stringify({ request: question, max_items: mode.items, unanswered_topics: result.gaps, evidence: result.evidence }),
