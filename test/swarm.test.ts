@@ -62,7 +62,8 @@ test("search records reject code URLs and controls before reaching Luna", () => 
   const sources: Source[] = sourcesFrom([
     { url: "javascript:alert(1)", content: text },
     { url: "https://alice:secret@example.org/", content: text },
-    { url: "https://example.org/#anchor", content: "\x1b\u202e" + text },
+    // Invisible characters can spell out instructions that the user would not see when picking recommendations.
+    { url: "https://example.org/#anchor", content: "\x1b\u202e\u200b\u{e0049}\u{e0067}\ufe0f\u3164" + text },
     { url: "https://example.org/", content: "Duplicate: " + text },
   ])
   expect(sources).toEqual([{ url: "https://example.org/", title: "example.org", text }])

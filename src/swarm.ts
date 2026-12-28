@@ -4,9 +4,10 @@ import { mkdir, mkdtemp, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { approvalLock } from "./lock.ts"
-import { readPages } from "./pages.ts"
+import { openPage, readPages } from "./pages.ts"
+import { createSearcher, rateLimited, type Ask } from "./search.ts"
 import { readSettings, SUMMARY_PROVIDER, type Model } from "./settings.ts"
-import { blood, clean, collect, dependencies, httpStatus, sourcesFrom, type Finding, type Lane, type Source } from "./swarm-core.ts"
+import { blood, clean, collect, dependencies, httpStatus, type Finding, type Lane } from "./swarm-core.ts"
 
 const ROOT = "research-swarm-coordinator"
 const WORKER = "research-swarm-luna"
@@ -20,6 +21,7 @@ const adviserPermissions = [
   ...fileTools.map((action) => ({ action, resource: "*", effect: "allow" as const })),
   ...secrets.map((resource) => ({ action: "read", resource, effect: "deny" as const })),
 ]
+const isSecret = (path: string) => secrets.some((glob) => new Bun.Glob(glob).match(path.toLowerCase().split("/").at(-1)!))
 export const isSwarmAgent = (agent?: string) => agent === ROOT || agent === WORKER || agent === ADVISER
 const planSystem = [
   "Plan web searches for the user's research question.",
@@ -87,23 +89,8 @@ type Plan = { lanes: Lane[]; generic: boolean; kind: string }
 type Report = { text: string; citations: number; pages: number; sites: number; topics: number; gaps: string[]; evidence: object[] }
 type Item = { title: string; what: string; why: string; check: string; confidence: string; sites: string[] }
 
-// Share search pacing and provider rests across locations on this server; workers can review in parallel.
-let nextSearchAt = 0
-let turn = 0
-const resting = new Map<string, number>()
-// OpenCode's own default when a search provider sends no Retry-After; the plugin cannot see that header.
-const COOLDOWN = 60_000
-const QUOTA_REST = 15 * 60_000
-const rateLimited = (status?: string) => status?.startsWith("search failed (HTTP 429") ?? false
-
-async function pause(ms: number, signal: AbortSignal) {
-  if (ms <= 0 || signal.aborted) return
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(done, ms)
-    function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve() }
-    signal.addEventListener("abort", done, { once: true })
-  })
-}
+// Shared across locations on this server, since the providers count all of them together.
+const searcher = createSearcher()
 
 export async function registerSwarm(ctx: Plugin.Context) {
   const location = { directory: ctx.location.directory }
@@ -137,9 +124,16 @@ export async function registerSwarm(ctx: Plugin.Context) {
     if (!step && !isSwarmAgent(event.agent)) return
     if (!step?.files || event.codemode || !fileTools.includes(event.tool)) throw new Error("Research workers cannot use this tool.")
   })
+  // A search with an explicit path or pattern also looks inside ignored files, and its permission does not name them.
+  await ctx.tool.hook("execute.after", (event) => {
+    if (!steps.get(event.sessionID)?.files || event.tool !== "grep" || event.status !== "completed") return
+    const matches = (event.result.output ?? []) as { entry: { path: string }; line: number; text: string }[]
+    const output = matches.filter((match) => !isSecret(match.entry.path))
+    event.result = { output, content: output.map((match) => `${match.entry.path}:${match.line}: ${match.text}`).join("\n") || "No matches found" }
+  })
   await ctx.permission.hook("evaluate", (event) => {
     if (!isSwarmAgent(event.agent) && !steps.has(event.sessionID)) return
-    const secret = event.action === "read" && event.resources.some((path) => secrets.some((glob) => new Bun.Glob(glob).match(path.split("/").at(-1)!)))
+    const secret = event.action === "read" && event.resources.some(isSecret)
     if (secret || !steps.get(event.sessionID)?.files || !fileTools.includes(event.action)) event.effect = "deny"
   })
   await ctx.session.hook("context", (event) => {
@@ -221,7 +215,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
   // Under an "ask" policy this shows the exact queries or pages before any are sent.
   const allowed = async (sessionID: SessionID, action: "websearch" | "webfetch", resources: string[], signal: AbortSignal) => {
     if (signal.aborted) return false
-    const save = action === "webfetch" ? ["*"] : resources
+    const save = action === "webfetch" ? [...new Set(resources.flatMap((url) => [new URL(url).origin, `${new URL(url).origin}/*`]))] : resources
     const asked = ctx.permission.assert({ sessionID, action, resources, save }).then(() => true, () => false)
     const stopped = new Promise<boolean>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true }))
     return await Promise.race([asked, stopped]) && !signal.aborted
@@ -232,51 +226,15 @@ export async function registerSwarm(ctx: Plugin.Context) {
     return { ...plan, lanes: plan.lanes.map((lane) => ({ name: clean(lane.name), query: clean(lane.query), needs: lane.needs.map(clean) })) }
   }
 
-  /**
-   * Runs one query. With several providers it takes them in turn, skipping any that refused lately. They come from the
-   * plugin's `search` setting, or from OpenCode's own when that is "random". Otherwise OpenCode's one provider is used.
-   */
-  const searchWeb = async (query: string, chosen: string[] | undefined, signal: AbortSignal): Promise<{ sources: Source[]; status: string }> => {
-    let status = "search returned no usable excerpts"
-    const providers: (string | undefined)[] = chosen ?? (selection?.current === "random"
-      ? (await ctx.websearch.providers({}, { signal })).data.map((provider) => provider.id).filter((id) => id !== SUMMARY_PROVIDER)
-      : [undefined, undefined])
-    const start = turn++
-    for (let waited = false; ;) {
-      for (const [i] of providers.entries()) {
-        const providerID = providers[(start + i) % providers.length]
-        if ((resting.get(providerID ?? "") ?? 0) > performance.now()) {
-          status = "search failed (HTTP 429)"
-          continue
-        }
-        const now = performance.now()
-        const slot = Math.max(now, nextSearchAt)
-        nextSearchAt = slot + 750
-        await pause(slot - now, signal)
-        signal.throwIfAborted()
-        try {
-          const { data } = await ctx.websearch.query({ query, ...providerID ? { providerID } : {} }, { signal })
-          if (data.providerID === SUMMARY_PROVIDER) {
-            return { sources: [], status: "search returned a summary instead of page text; choose another websearch provider" }
-          }
-          const sources = sourcesFrom(data.results)
-          if (sources.length) return { sources, status: "ok" }
-          status = "search returned no usable excerpts"
-        } catch (error) {
-          signal.throwIfAborted()
-          const code = httpStatus(error)
-          status = code ? `search failed (HTTP ${code})` : "search failed"
-          if (code === 429) resting.set(providerID ?? "", performance.now() + COOLDOWN)
-          else if (code && [401, 402, 403, 432].includes(code)) resting.set(providerID ?? "", performance.now() + QUOTA_REST)
-        }
-      }
-      // Every provider refused. Wait out the pause once; a second refusal means the quota is used up.
-      if (waited || !rateLimited(status)) return { sources: [], status }
-      waited = true
-      await pause(COOLDOWN, signal)
-      signal.throwIfAborted()
-    }
+  // The plugin's `search` setting, or OpenCode's own provider. When that is "random", all of them except the one that
+  // returns summaries.
+  const searchProviders = async (chosen?: string[]): Promise<(string | undefined)[]> => {
+    if (chosen) return chosen
+    if (selection?.current !== "random") return [undefined, undefined]
+    return (await ctx.websearch.providers()).data.map((provider) => provider.id).filter((id) => id !== SUMMARY_PROVIDER)
   }
+  const askProvider: Ask = async (query, providerID, signal) =>
+    (await ctx.websearch.query({ query, ...providerID ? { providerID } : {} }, { signal })).data
 
   /** Fails before any work starts if a chosen model or search provider does not exist. */
   const checkSettings = async () => {
@@ -370,12 +328,14 @@ export async function registerSwarm(ctx: Plugin.Context) {
         const flag = input.match(/^--(quick|deep)(?=\s|$)/)?.[1] as "quick" | "deep" | undefined
         const question = flag ? input.slice(flag.length + 2).trim() : input
         const mode = modes[flag ?? "normal"]
-        const settings = await checkSettings()
         if (!question || Buffer.byteLength(question) > 2_000) throw new Error("Give /swarm a question of up to 2,000 bytes.")
         const run = { owner: sessionID, stop: new AbortController(), done: undefined as Promise<void> | undefined }
         running = run
         const signal = run.stop.signal
         try {
+          const settings = await checkSettings()
+          const providers = await searchProviders(settings.search)
+          searcher.newRun()
           await mkdir(state, { recursive: true, mode: 0o700 })
           const directory = await mkdtemp(join(state, "run-"))
           const report = join(directory, "report.txt")
@@ -398,14 +358,15 @@ export async function registerSwarm(ctx: Plugin.Context) {
             let readable = mode.pages > 0
             const search = (lanes: Lane[]) => collect(lanes, signal, mode.minutes * 60_000, async (lane, deadline) => {
               if (exhausted) return { sources: [], answer: "", status: exhausted }
-              const found = await searchWeb(lane.query, settings.search, deadline)
+              const found = await searcher.run(askProvider, lane.query, providers, deadline)
               if (rateLimited(found.status)) exhausted = found.status
               let { sources } = found
               if (!sources.length) return { sources, answer: "", status: found.status }
               const topic = [lane.name, lane.query, ...lane.needs].join(" ")
               // One refusal covers the run; the search excerpts are still used.
               if (readable) readable = await allowed(sessionID, "webfetch", sources.map((source) => source.url), AbortSignal.any([deadline, AbortSignal.timeout(120_000)]))
-              if (readable) sources = await readPages(sources, mode.pages, topic, deadline)
+              if (readable) sources = await readPages(sources, mode.pages, topic, deadline, (url, signal) =>
+                openPage(url, signal, { check: (next) => allowed(sessionID, "webfetch", [next], signal) }))
               const { text } = await blood<{ text: string }>({ op: "prompt", question, lane: lane.name, needs: lane.needs, sources })
               return { sources, ...await think(parent.id, lane.name, { mode, model: settings.model, system: workerSystem, input: text }, deadline) }
             })
@@ -448,8 +409,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
             const answered = `${result.topics - result.gaps.length} of ${result.topics} topics answered`
             const sources = `${result.pages} cited sources on ${result.sites} sites`
             const limited = findings.some((finding) => rateLimited(finding.status)) ? " Web search was rate limited, so some topics could not be searched. Connecting a search provider account with /connect raises the limit." : ""
-            const summary = `Research swarm ${signal.aborted ? "stopped" : "finished"}: ${answered}, ${sources}.${limited}`
+            let summary = `Research swarm ${signal.aborted ? "stopped" : "finished"}: ${answered}, ${sources}.${limited}`
             if (signal.aborted) return await notice(sessionID, summary, report)
+            if (result.citations && !brief.items.length) summary += " No usable recommendations could be written, so only the evidence was saved."
             const items = brief.items.map((item) => ({
               title: clean(item.title), what: clean(item.what), why: clean(item.why), check: clean(item.check), confidence: item.confidence, sites: item.sites.map(clean),
             }))

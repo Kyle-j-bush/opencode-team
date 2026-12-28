@@ -8,6 +8,8 @@ const DEFAULT_MODEL = "openai/gpt-6-luna"
 function parseModel(name: string, value: unknown): Model {
   const match = typeof value === "string" ? value.match(/^([^/\s]+)\/([^#\s]+)(?:#([^#\s]+))?$/) : undefined
   if (!match) throw new Error(`opencode-team: swarm.${name} must look like "openai/gpt-6-luna" or "openai/gpt-6-luna#high".`)
+  // OpenCode 2.6 gives Claude its own prompt and the project's instructions, whatever a plugin sets instead.
+  if (match[1] === "claude-agent") throw new Error(`opencode-team: swarm.${name} cannot use claude-agent models yet, because OpenCode does not pass them the swarm's instructions.`)
   return { providerID: match[1]!, id: match[2]!, ...match[3] ? { variant: match[3] } : {} }
 }
 

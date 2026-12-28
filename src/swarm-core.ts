@@ -32,9 +32,10 @@ export async function blood<T>(input: object): Promise<T> {
   return JSON.parse(output) as T
 }
 
-// Keep search content inert in the plain-text report, including terminal and bidirectional controls.
+// Keep web content inert and fully visible: no terminal or bidirectional controls, and none of the invisible characters
+// that can hide instructions from the person reading them.
 export function clean(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+  return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u034f\u115f\u1160\u17b4\u17b5\u2028\u2029\u2800\u3164\uffa0\ufe00-\ufe0f\u{e0000}-\u{e0fff}\p{Cf}\p{Co}\p{Cs}]/gu, "")
 }
 
 const tracking = /^(?:utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|yclid|ttclid|twclid|igshid|srsltid|mc_[ce]id|_hs(?:enc|mi))$/i

@@ -20,30 +20,40 @@ export function isPublicAddress(address: string) {
   return isIP(address) === 6 && /^[23][0-9a-f]{3}:/i.test(address) && !/^(?:2001:0*:|2001:db8:|2002:)/i.test(address)
 }
 
-async function assertPublic(url: URL) {
+type Options = {
+  /** Asked before following a redirect to another site. */
+  check?: (url: string) => Promise<boolean>
+  get?: (url: URL, init: RequestInit) => Promise<Response>
+  resolve?: (host: string) => Promise<{ address: string }[]>
+}
+
+async function assertPublic(url: URL, resolve: NonNullable<Options["resolve"]>) {
   if (url.protocol !== "https:" || url.port || url.username || url.password) throw new Error("not a plain https page")
   const host = url.hostname.replace(/\.$/, "")
   if (isIP(host.replace(/^\[|\]$/g, "")) || !host.includes(".")) throw new Error("not a public site")
   // The address is looked up again when the page is fetched, so a site that changes its answer in between could still
   // reach a private address. What it returned would only be read by a worker without tools.
-  const found = await lookup(host, { all: true })
+  const found = await resolve(host)
   if (!found.length || !found.every((item) => isPublicAddress(item.address))) throw new Error("not a public site")
 }
 
 /** Fetches one page as text. Every redirect is checked like the first address. */
-export async function openPage(address: string, signal: AbortSignal): Promise<string> {
+export async function openPage(address: string, signal: AbortSignal, options: Options = {}): Promise<string> {
+  const { check, get = fetch, resolve = (host) => lookup(host, { all: true }) } = options
   let url = new URL(address)
   for (let hop = 0; hop < 5; hop++) {
     if (url.protocol === "http:" && !url.port) url.protocol = "https:"
-    await assertPublic(url)
-    const response = await fetch(url, {
+    await assertPublic(url, resolve)
+    const response = await get(url, {
       redirect: "manual", signal, credentials: "omit",
       headers: { "User-Agent": "Mozilla/5.0 (compatible; research-swarm)", Accept: "text/html,text/markdown,text/plain" },
     })
     const next = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null
     if (next) {
       await response.body?.cancel()
-      url = new URL(next, url)
+      const target = new URL(next, url)
+      if (check && target.host !== url.host && !await check(target.href)) throw new Error("not allowed")
+      url = target
       continue
     }
     const type = response.headers.get("content-type") ?? ""
@@ -71,13 +81,20 @@ const decode = (text: string) => text.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|
   return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " "
 })
 
-/** What a reader would see: scripts, menus and hidden text are dropped, since hidden text is a common place for injections. */
+const invisible = /display:none|visibility:(?:hidden|collapse)|(?:opacity|font-size|max-height):0*\.?0+(?:[a-z%]*)(?:;|!|$)|(?:left|right|top|bottom|text-indent):-\d{3,}/i
+
+/**
+ * Roughly what a reader would see. Scripts, menus and text hidden by an attribute or inline style are dropped, since that
+ * is a common place for injections. Text hidden by a stylesheet is not recognized.
+ */
 export function htmlText(html: string): string {
   const visible = new HTMLRewriter()
-    .on("script,style,noscript,template,svg,iframe,object,nav,footer,aside,form,select,[hidden],[aria-hidden=true]", { element: (element) => { element.remove() } })
+    .on("script,style,noscript,template,svg,iframe,object,nav,footer,aside,form,select,[hidden]", { element: (element) => { element.remove() } })
     .on("[style]", { element: (element) => {
-      if (/display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?![.\d])|font-size\s*:\s*0(?![.\d])/i.test(element.getAttribute("style") ?? "")) element.remove()
+      const style = decode((element.getAttribute("style") ?? "").slice(0, 2_000)).replace(/\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/|\s+/g, "")
+      if (invisible.test(style)) element.remove()
     } })
+    .on("[aria-hidden]", { element: (element) => { if (element.getAttribute("aria-hidden")?.trim().toLowerCase() === "true") element.remove() } })
     .on("p,br,li,h1,h2,h3,h4,h5,h6,tr,div,section,article,pre,blockquote,dt,dd,title", { element: (element) => {
       element.before("\n")
       if (!element.selfClosing && element.tagName !== "br") element.after("\n")
@@ -85,7 +102,7 @@ export function htmlText(html: string): string {
     .on("td,th", { element: (element) => { element.before(" | ") } })
     .onDocument({ comments: (comment) => { comment.remove() } })
     .transform(html)
-  return clean(decode(visible.replace(/<[^>]*>/g, "")).replaceAll("⋯", "…"))
+  return clean(decode(visible.replace(/<[^<>]*>/g, "")).replaceAll("⋯", "…"))
     .replace(/[^\S\n]+/g, " ").replace(/ ?\n[\n ]*/g, "\n").trim()
 }
 

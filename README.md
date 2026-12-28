@@ -27,7 +27,7 @@ Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a 
 | `/swarm --quick <question>` | 1 topic | none | no |
 
 1. **Plan.** The model splits the question into distinct topics. For each it writes one search and a checklist of what the answer must state. It sees the question and the package names in the project's `package.json`, so a question about "my plugin" can name the right technology. Local packages, the project's own scope and scopes mapped to a private registry in `.npmrc` are left out; a private package on the public npm registry cannot be recognized. If planning fails, generic searches are used and the report says so.
-2. **Search and read.** Six topics run at a time. `--deep` also opens the best results and keeps the parts about the topic, without scripts, menus or hidden text. A worker with no tools then picks exact quotes.
+2. **Search and read.** Six topics run at a time. `--deep` also opens the best results and keeps the parts about the topic, without scripts, menus or text hidden in the page's HTML. A worker with no tools then picks exact quotes.
 3. **Grade and fill gaps.** A separate worker grades all evidence against the checklists. Each round gives unfinished topics one more search, aimed at what is still missing, and stops early when nothing is left to fill. `--deep` also looks for a second site behind every answer.
 4. **Advise.** Blood checks every quote against its source, keeps each distinct excerpt and counts each page once. An adviser turns the evidence into recommendations: what to do, why, how to check it and how sure it is. If your request is about your own project, it reads the project first.
 5. **You pick.** The chat asks which recommendations it may use, then continues your request with those. Close the question to share none.
@@ -55,7 +55,7 @@ Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
 }
 ```
 
-- **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. Without a variant, OpenAI models run at `high` effort, or `xhigh` with `--deep`; other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model.
+- **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. Without a variant, OpenAI models run at `high` effort, or `xhigh` with `--deep`; other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model. Models from `claude-agent` do not work yet, because OpenCode 2.6 does not pass them the swarm's instructions.
 - **Search** without this setting follows OpenCode's own `websearch.provider`. If that is `"random"`, the swarm takes the available providers in turn. Claude's search is always skipped, because it returns a written summary instead of page text.
 - The `coordinator` and `reviewer` agents take their model from OpenCode's own `agents` setting.
 
@@ -64,10 +64,10 @@ Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
 Web pages can contain text written to hijack a model. No known method reliably detects that, so the swarm assumes a model that reads web text can be fooled and limits what it can do.
 
 - **Workers have no tools.** The models that write search queries never see page text. The grader does, but can only answer with checklist numbers.
-- **The adviser can only read.** It has `read`, `glob` and `grep` inside the project, not the web, a shell or edits. Files that usually hold secrets, such as `.env`, cannot be read, but `grep` can still match lines in them if Git does not ignore them.
-- **You see what the chat gets.** Only the recommendations you pick reach it, exactly as shown and with links removed.
-- **The chat is then locked.** Until your next message, edits, commands, web access, subagents and other plugins' tools need your approval, in this chat and its subagents, even if your rules allow them or you chose "always". A client set to approve everything by itself still does.
-- **Pages come only from the public internet,** over `https`. Addresses on your machine or network are refused.
+- **The adviser can only read.** It has `read`, `glob` and `grep` inside the project, not the web, a shell or edits. Files that usually hold secrets, such as `.env`, are left out of both reading and searching. A secret in any other file can be read.
+- **You see what the chat gets.** Only the recommendations you pick reach it, exactly as shown, with links and invisible characters removed.
+- **The chat is then locked.** Until your next message, edits, commands, web access, subagents and other plugins' tools need your approval, in this chat and its subagents, even if your rules allow them or you chose "always". A message the chat sends itself does not count. Approving a command that starts another session, or runs OpenCode's own command line, gives it that much freedom, so read what it asks. A client set to approve everything by itself still does.
+- **Pages come only from the public internet,** over `https`. Addresses on your machine or network are refused, including after a redirect, and a redirect to another site follows your `webfetch` rules.
 
 This does not stop a page from misleading you with bad advice, so check the listed sites. `bun run test:attacks` runs a real OpenCode with a fake model that obeys every injected instruction, and fails if any of it gets through.
 
@@ -75,7 +75,7 @@ Searches and pages honor the chat's `websearch` and `webfetch` permissions; if t
 
 ### Rate limits
 
-Without a connected account, search providers allow only a small anonymous quota. Connect one with `/connect`, or use several. A provider that refuses is rested while the others carry on. If all of them refuse, the swarm waits 60 seconds and tries once more, then stops searching, saves what it has and says so.
+Without a connected account, search providers allow only a small anonymous quota. Connect one with `/connect`, or use several. A provider that refuses is rested while the others carry on. If all of them refuse, each search waits until the rest is over, about 60 seconds, and tries once more, then stops searching, saves what it has and says so.
 
 ## Layout
 

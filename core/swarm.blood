@@ -163,7 +163,7 @@ priv struct BadRequest {
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
-        let input = std.sys.Stdio.read_all_bytes(4_000_000)?.to_str()?
+        let input = std.sys.Stdio.read_all_bytes(32_000_000)?.to_str()?
         let req = std.json.decode<Request>(input)?
         let result = run(req)?
         std.sys.Stdio.write_out(result)?
@@ -546,7 +546,7 @@ priv fn plain(input: str, limit: u64) -> str {
     let words: Vec<str> = []
     for word in one_line(input).split(" ") {
         if word.is_empty() { continue }
-        if word.contains("://") || word.contains("](") || word.starts_with("www.") {
+        if is_link(word) {
             words.push("[link removed]")
         } else {
             words.push(word.clone())
@@ -563,6 +563,21 @@ priv fn plain(input: str, limit: u64) -> str {
         short.push(word)
     }
     "$short…"
+}
+
+// A web address with or without its scheme: "evil.example/x" and "evil.example?q=1", but not "src/swarm.ts" or "and/or".
+priv fn is_link(word: str) -> bool {
+    if word.contains("://") || word.contains("](") || word.starts_with("www.") { return true }
+    let host = word.replace("?", "/").split("/")
+    if host.len() < 2 || host[1].is_empty() { return false }
+    let labels = host[0].split(".")
+    if labels.len() < 2 || labels[0].is_empty() { return false }
+    let last = labels[labels.len() - 1]
+    if last.len() < 2 { return false }
+    for c in last.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false }
+    }
+    true
 }
 
 priv fn site_of(url: str) -> str {
