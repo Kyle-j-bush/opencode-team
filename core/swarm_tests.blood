@@ -218,6 +218,8 @@ test "recommendations need real citations, lose their links and are never all di
 
 test "links are removed, and names with dots and slashes are kept" {
     assert plain("See (https://evil.example/c?t=1), ![x](//evil.example/c) or WWW.evil.example now", 200) == "See [link removed] [link removed] or [link removed] now"
+    assert plain("Use <img src=https:evil.example/p> or HTTP:evil.example", 200) == "Use < img [link removed] or [link removed]"
+    assert plain("<img src=//evil.example/p>", 200) == "< img src=//evil.example/p>"
     let kept = "Edit src/swarm.ts and/or README.md/AGENTS.md, use Promise.all/allSettled, allow 10.0.0.0/8"
     assert plain(kept, 200) == kept
 }
@@ -228,4 +230,14 @@ test "a long recommendation is shortened at a word" {
     let short = plain(long, 100)
     assert characters(short) <= 100
     assert short.ends_with("word…")
+}
+
+test "an unclear question is flagged, and the short answer is cleaned like every other line" {
+    assert make_plan("improve this", "{\"unclear\":true}", 6).unclear
+    assert !make_plan("improve this", planner_answer([Lane { name: "Dates", query: "halfpenny dates" }]), 6).unclear
+    assert !make_plan("improve this", "Sorry", 6).unclear
+    let findings: Vec<Finding> = [reviewed("T", "q", "answered", "https://a.example/", "The first real excerpt from a page.")]
+    assert make_brief("{\"answer\":\"Yes.\\nSee https://evil.example/c now\",\"items\":[]}", findings, 5).answer == "Yes. See [link removed] now"
+    assert make_brief("{\"items\":[]}", findings, 5).answer == ""
+    assert make_brief("{\"answer\":\"The evidence does not say.\"}", findings, 5).answer == "The evidence does not say."
 }

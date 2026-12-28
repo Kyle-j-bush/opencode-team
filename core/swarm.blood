@@ -16,8 +16,9 @@ priv struct Draft {
 
 @derive(std.Json)
 priv struct Topics {
-    topics: Vec<Draft>
+    topics: Vec<Draft> = []
     kind: str = ""
+    unclear: bool = false
 }
 
 @derive(std.Json)
@@ -25,6 +26,7 @@ priv struct Plan {
     lanes: Vec<Lane>
     generic: bool = false
     kind: str = ""
+    unclear: bool = false
 }
 
 @derive(std.Json)
@@ -138,7 +140,8 @@ priv struct Suggestion {
 
 @derive(std.Json)
 priv struct Advice {
-    items: Vec<Suggestion>
+    answer: str = ""
+    items: Vec<Suggestion> = []
 }
 
 @derive(std.Json)
@@ -155,6 +158,7 @@ priv struct Item {
 priv struct Brief {
     items: Vec<Item>
     text: str
+    answer: str
 }
 
 priv struct BadRequest {
@@ -223,7 +227,15 @@ priv fn make_plan(question: str, answer: str, limit: u64) -> Plan {
         "facts" => "facts",
         _ => "",
     }
-    Plan { lanes, generic, kind }
+    Plan { lanes, generic, kind, unclear: points_at_nothing(answer) }
+}
+
+// The planner could not tell what the question is about, so the user is asked before anything is searched.
+priv fn points_at_nothing(answer: str) -> bool {
+    let parsed = std.json.decode<Topics>(answer) catch {
+        std.json.Bad { .. } => return false,
+    }
+    parsed.unclear
 }
 
 priv fn plan_kind(answer: str) -> str {
@@ -506,7 +518,7 @@ priv fn make_report(question: str, findings: Vec<Finding>, grade: str, cancelled
 // anything too long is cut rather than losing the item, and extra items are dropped rather than losing them all.
 priv fn make_brief(answer: str, findings: Vec<Finding>, limit: u64) -> Brief {
     let parsed = std.json.decode<Advice>(answer) catch {
-        std.json.Bad { .. } => return Brief { items: [], text: "" },
+        std.json.Bad { .. } => return Brief { items: [], text: "", answer: "" },
     }
     let cited = weigh(findings).cited
     let items: Vec<Item> = []
@@ -538,13 +550,14 @@ priv fn make_brief(answer: str, findings: Vec<Finding>, limit: u64) -> Brief {
         if !item.check.is_empty() { text.push("   Check: ${item.check}\n") }
         items.push(move item)
     }
-    Brief { items: move items, text: move text }
+    Brief { items: move items, text: move text, answer: plain(parsed.answer, 600) }
 }
 
 // Text that may reach the user's chat: one line, bounded, and without links, which could carry data out when opened.
 priv fn plain(input: str, limit: u64) -> str {
     let words: Vec<str> = []
-    for word in one_line(input).split(" ") {
+    // With a space after it, "<" cannot start a tag such as an image that loads from an address.
+    for word in one_line(input.replace("<", "< ")).split(" ") {
         if word.is_empty() { continue }
         if is_link(word) {
             words.push("[link removed]")
@@ -568,7 +581,8 @@ priv fn plain(input: str, limit: u64) -> str {
 // What a client could turn into something to open. A bare "example.com/page" stays: it is not a link, and it cannot be
 // told apart from "README.md/AGENTS.md" or "Promise.all/allSettled".
 priv fn is_link(word: str) -> bool {
-    word.contains("://") || word.contains("](") || word.lower().contains("www.")
+    let low = word.lower()
+    low.contains("://") || low.contains("](") || low.contains("www.") || low.contains("http:") || low.contains("https:")
 }
 
 priv fn site_of(url: str) -> str {
