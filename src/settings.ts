@@ -1,5 +1,5 @@
 export type Model = { providerID: string; id: string; variant?: string }
-export type Settings = { model: Model; adviser: Model; search?: string[]; researchers?: number }
+export type Settings = { model: Model; adviser: Model; search?: string[]; researchers?: number; deepResearchers?: number }
 
 /** This provider puts a model-written summary where page text belongs, so nothing in it can be quoted as a source. */
 export const SUMMARY_PROVIDER = "claude-agent"
@@ -17,15 +17,17 @@ function parseModel(name: string, value: unknown): Model {
 export function readSettings(options: Readonly<Record<string, unknown>> = {}): Settings {
   const swarm = (options.swarm ?? {}) as Record<string, unknown>
   if (typeof swarm !== "object" || Array.isArray(swarm)) throw new Error("opencode-team: swarm must be an object.")
-  const unknown = Object.keys(swarm).filter((name) => !["model", "adviser", "search", "researchers"].includes(name))
-  if (unknown.length) throw new Error(`opencode-team: unknown swarm setting ${unknown.join(", ")}. Use model, adviser, search or researchers.`)
+  const unknown = Object.keys(swarm).filter((name) => !["model", "adviser", "search", "researchers", "deepResearchers"].includes(name))
+  if (unknown.length) throw new Error(`opencode-team: unknown swarm setting ${unknown.join(", ")}. Use model, adviser, search, researchers or deepResearchers.`)
   const model = parseModel("model", swarm.model ?? DEFAULT_MODEL)
   const adviser = swarm.adviser === undefined ? model : parseModel("adviser", swarm.adviser)
-  const { researchers } = swarm
-  if (researchers !== undefined && !(typeof researchers === "number" && Number.isInteger(researchers) && researchers >= 1 && researchers <= 12)) {
-    throw new Error("opencode-team: swarm.researchers must be a whole number from 1 to 12.")
+  const count = (name: "researchers" | "deepResearchers") => {
+    const value = swarm[name]
+    if (value === undefined) return {}
+    if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 12) return { [name]: value }
+    throw new Error(`opencode-team: swarm.${name} must be a whole number from 1 to 12.`)
   }
-  const base = { model, adviser, ...researchers === undefined ? {} : { researchers } }
+  const base = { model, adviser, ...count("researchers"), ...count("deepResearchers") }
   if (swarm.search === undefined) return base
   const search = [swarm.search].flat()
   if (!search.length || !search.every((id): id is string => typeof id === "string" && /^[\w.-]+$/.test(id))) {

@@ -469,8 +469,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
         const signal = run.stop.signal
         try {
           const settings = await checkSettings()
-          // The setting is for a plain /swarm: that many at first, and as many again to follow up.
-          const first = flag ? 0 : settings.researchers ?? 0
+          // That many at first, and as many again to follow up. --quick always sends one.
+          const first = (flag === "quick" ? 0 : flag === "deep" ? settings.deepResearchers : settings.researchers) ?? 0
           if (first) mode = { ...mode, researchers: first * 2 }
           const providers = await searchProviders(settings.search)
           searcher.newRun()
