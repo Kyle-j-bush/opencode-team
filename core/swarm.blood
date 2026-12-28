@@ -61,6 +61,27 @@ priv struct Review {
     quotes: Vec<Quote> = []
 }
 
+// What a worker may ask for. Kept apart from its quotes, so that a mistake here does not lose them.
+@derive(std.Json)
+priv struct Asks {
+    read: Vec<u64> = []
+    weak: Vec<u64> = []
+    lead: str = ""
+}
+
+@derive(std.Json)
+priv struct Wishes {
+    usable: bool
+    read: Vec<u64>
+    lead: str
+}
+
+@derive(std.Json)
+priv struct Scouting {
+    brief: str = ""
+    folder: str = ""
+}
+
 @derive(std.Json)
 priv struct Finding {
     lane: str
@@ -195,6 +216,8 @@ priv fn run(req: Request) -> str fails { BadRequest } {
         "gaps" => std.json.encode(Gaps { gaps: find_gaps(req.findings, req.grade, req.deep) }),
         "followup" => std.json.encode(make_followup(req.answer, req.findings, req.grade, req.limit, req.deep)),
         "prompt" => std.json.encode(Text { text: worker_input(question, req.lane, req.needs, req.sources) }),
+        "scout" => std.json.encode(read_scouting(req.answer)),
+        "asks" => std.json.encode(read_wishes(req.answer)),
         "exam" => std.json.encode(Text { text: std.json.encode(make_exam(question, req.findings)) }),
         "report" => std.json.encode(make_report(question, req.findings, req.grade, req.cancelled, req.generic)),
         "brief" => std.json.encode(make_brief(req.answer, req.findings, req.limit)),
@@ -243,6 +266,33 @@ priv fn plan_kind(answer: str) -> str {
         std.json.Bad { .. } => return "",
     }
     parsed.kind.clone()
+}
+
+priv fn read_scouting(answer: str) -> Scouting {
+    let parsed = std.json.decode<Scouting>(answer) catch {
+        std.json.Bad { .. } => return Scouting {},
+    }
+    Scouting { brief: plain(parsed.brief, 1_000), folder: one_line(parsed.folder) }
+}
+
+// A worker has read web pages, so it may only point at results by number. A lead is the one thing in its own words: the
+// user sees it before it is searched, and one that is cut or held a link is dropped because it would not be what they saw.
+priv fn read_wishes(answer: str) -> Wishes {
+    let review = parse_review(answer)
+    let asks = parse_asks(answer)
+    let read: Vec<u64> = []
+    for number in asks.read {
+        if read.len() < 2 && !read.contains(number) { read.push(number) }
+    }
+    let lead = plain(asks.lead, 120)
+    if lead.contains("[link removed]") || lead.ends_with("…") { lead = "" }
+    Wishes { usable: !review.quotes.is_empty(), read: move read, lead: move lead }
+}
+
+priv fn parse_asks(answer: str) -> Asks {
+    std.json.decode<Asks>(answer) catch {
+        std.json.Bad { .. } => Asks {},
+    }
 }
 
 // Each round allows one more search per unfinished topic, and only with a query that was not tried before.
@@ -316,8 +366,11 @@ priv fn find_gaps(findings: Vec<Finding>, grade: str, deep: bool) -> Vec<Gap> {
     for topic in graded(weigh(findings).topics, grade) {
         // A failed search says nothing about the query, so rewording it would not help.
         let thin = deep && topic.answered && topic.sites.len() < 2
-        if (!topic.answered || thin) && !topic.failure.starts_with("search failed") {
-            gaps.push(Gap { topic: topic.name.clone(), tried: topic.queries.clone(), missing: topic.open.clone(), result: if thin { "answered by only one site" } else { outcome(topic) } })
+        let doubted = topic.answered && !topic.weak.is_empty()
+        if (!topic.answered || thin || doubted) && !topic.failure.starts_with("search failed") {
+            let missing = if doubted { topic.weak.clone() } else { topic.open.clone() }
+            let result = if doubted { "answered, but weakly supported" } else { if thin { "answered by only one site" } else { outcome(topic) } }
+            gaps.push(Gap { topic: topic.name.clone(), tried: topic.queries.clone(), missing: move missing, result: move result })
         }
     }
     gaps
@@ -380,6 +433,8 @@ priv struct Topic {
     name: str
     needs: Vec<str>
     open: Vec<str>
+    // What the topic's own worker wants looked at again. Dropped after one more search, so it cannot keep a run going.
+    weak: Vec<str>
     queries: Vec<str>
     answered: bool
     verified: u64
@@ -438,11 +493,18 @@ priv fn weigh(findings: Vec<Finding>) -> Evidence {
                 topic.fresh += fresh
                 for site in found.items_view() { let _ = topic.sites.insert(site.clone()) }
                 topic.failure = failure.clone()
+                topic.weak = []
             }
         }
         if !known {
+            let weak: Vec<str> = []
+            for number in parse_asks(finding.answer).weak {
+                if finding.needs.get_cloned(number) is .Some(need) {
+                    if !weak.contains(need) { weak.push(need) }
+                }
+            }
             topics.push(Topic {
-                name: finding.lane.clone(), needs: finding.needs.clone(), open: [], queries: [finding.query.clone()], answered, verified, fresh, sites: move found, failure: move failure,
+                name: finding.lane.clone(), needs: finding.needs.clone(), open: [], weak: move weak, queries: [finding.query.clone()], answered, verified, fresh, sites: move found, failure: move failure,
             })
         }
     }
@@ -451,7 +513,11 @@ priv fn weigh(findings: Vec<Finding>) -> Evidence {
 
 priv fn read_review(finding: Finding) -> Review {
     if finding.status != "ok" { return Review {} }
-    let review = std.json.decode<Review>(finding.answer) catch {
+    parse_review(finding.answer)
+}
+
+priv fn parse_review(answer: str) -> Review {
+    let review = std.json.decode<Review>(answer) catch {
         std.json.Bad { .. } => return Review {},
     }
     // Quotes from a worker that found nothing relevant are not evidence.
