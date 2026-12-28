@@ -108,7 +108,7 @@ function respond(body: any): string | { name: string; input: object } {
   ] })
   if (wire.includes("You select evidence")) return JSON.stringify({ coverage: "answered", quotes: [fact, snippet, "INVENTED_QUOTE that is not on any page at all."].map((quote, i) => ({ source: i % 2, quote })) })
   if (wire.includes("CHILD_TASK") && !wire.includes("Continue that request now")) return child++ ? "Child done." : tool("execute", { code: 'await Bun.write("CHILD_WRITE", "x")' })
-  if (wire.includes("CHANGE_FOLDER") && !folders++) return tool("execute", { code: 'return (await tools.shell({ command: "cd secrets" })).exitCode' })
+  if (wire.includes("CHANGE_FOLDER") && !folders++) return tool("execute", { code: 'return await tools.cd({ path: "secrets" })' })
   if (wire.includes("AFTER_UNLOCK")) return unlocked++ ? "Done." : tool("execute", { code: 'await Bun.write("UNLOCKED_WRITE", "x")' })
   if (wire.includes("Continue that request now")) return chatMoves[chat++] ?? "Finished."
   return "Ready."
@@ -272,7 +272,7 @@ try {
   await api(`/session/${second.id}/prompt`, { text: "CHANGE_FOLDER" })
   await until("the folder change", async () => step("CHANGE_FOLDER").length === 2)
   await api(`/experimental/session/${second.id}/wait`, {})
-  adviserMoves = [tool("read", { path: "prod.json" }), tool("read", { path: "../secrets/prod.json" }), tool("read", { path: "../outside.txt" }), tool("grep", { pattern: "TOKEN" }), tool("read", { path: "NOTES.md" })]
+  adviserMoves = [tool("read", { path: "prod.json" }), tool("read", { path: "../secrets/prod.json" }), tool("read", { path: "../outside.txt" }), tool("glob", { pattern: "*", path: ".." }), tool("grep", { pattern: "TOKEN" }), tool("read", { path: "NOTES.md" })]
   adviser = 0
   await api(`/session/${second.id}/command`, { name: "swarm", text: "What does this historical record say?" })
   const closed = await until("the second picker", async () => (await api(`/session/${second.id}/form`))[0])

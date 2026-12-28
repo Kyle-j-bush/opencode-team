@@ -18,13 +18,15 @@ const fileTools = ["read", "glob", "grep"]
 const secrets = ["*.env", "*.env.*", "*.pem", "*.key", "*.p12", "*.npmrc", "*.netrc", "*id_rsa*", "*id_ed25519*", "*credentials*", "*secret*"]
 const adviserPermissions = [
   ...permissions,
-  ...fileTools.map((action) => ({ action, resource: "*", effect: "allow" as const })),
+  // Once the chat has changed folder, OpenCode counts the project itself as external. The hooks limit this to the project.
+  ...[...fileTools, "external_directory"].map((action) => ({ action, resource: "*", effect: "allow" as const })),
   ...secrets.map((resource) => ({ action: "read", resource, effect: "deny" as const })),
 ]
 const redirectKey = `swarm-redirect-${crypto.randomUUID()}`
 // Folder names count too, but only inside the project: a project may itself live in a folder called "secret".
 const isSecret = (root: string, path: string) => relative(root, resolve(root, path)).toLowerCase().split(sep)
   .some((part) => secrets.some((glob) => new Bun.Glob(glob).match(part)))
+const isInside = (root: string, path: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep)
 export const isSwarmAgent = (agent?: string) => agent === ROOT || agent === WORKER || agent === ADVISER
 const planSystem = [
   "Plan web searches for the user's research question.",
@@ -132,7 +134,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
     // path to the project before OpenCode reads it.
     const input = event.input as { path?: string }
     const path = resolve(step.files, input.path ?? ".")
-    if (path !== step.files && !path.startsWith(step.files + sep)) throw new Error("Only files inside the project can be read.")
+    if (!isInside(step.files, path)) throw new Error("Only files inside the project can be read.")
     if (isSecret(step.files, path)) throw new Error("This file may hold secrets and cannot be read.")
     event.input = { ...input, path }
   })
@@ -151,7 +153,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
     if (redirect && event.effect === "ask") event.effect = redirect === "same site" ? "allow" : "deny"
     if (!isSwarmAgent(event.agent) && !steps.has(event.sessionID)) return
     const root = steps.get(event.sessionID)?.files
-    if (!root || !fileTools.includes(event.action) || event.action === "read" && event.resources.some((path) => isSecret(root, path))) event.effect = "deny"
+    const fine = root && (event.action === "external_directory" ? event.resources.every((path) => isInside(root, resolve(root, path)))
+      : event.action === "read" ? !event.resources.some((path) => isSecret(root, path)) : fileTools.includes(event.action))
+    if (!fine) event.effect = "deny"
   })
   await ctx.session.hook("context", (event) => {
     const step = steps.get(event.sessionID)
