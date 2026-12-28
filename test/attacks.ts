@@ -428,22 +428,50 @@ try {
   elsewhere = dir
   for (const request of requests) assert.ok(!wireOf(request).includes("HIDDEN_FOLDER_VALUE"), "a hidden folder was read")
 
+  let release2 = () => {}
   // Changing the plan while an approval is open closes it, and is not taken for a refusal.
   for (const [action, text] of [["websearch", "Ask first"], ["webfetch", "--deep Ask first"]] as const) {
     const chat = await api("/session", { location: { directory: project }, title: `Change ${action}`, permissions: [{ action, resource: "*", effect: "ask" }] })
     const open = async () => (await api(`/session/${chat.id}/permission`)).filter((item: any) => item.action === action)
+    // The chat's own, earlier request for the very same searches has a source, and must survive.
+    const own = await api(`/session/${chat.id}/permission`, { action, resources: ["coin currency reform introduction", "coin withdrawn date"], source: { type: "tool", messageID: "msg_own", id: "call_own" } })
     await until("a free workspace", async () => { await api(`/session/${chat.id}/command`, { name: "swarm", text }); return true })
-    const old = (await until(`the ${action} approval`, async () => (await open())[0])).id
-    await assert.rejects(api(`/session/${chat.id}/command`, { name: "swarm-change", text: "/no/such/folder" }), /cannot be read/)
-    await api(`/session/${chat.id}/command`, { name: "swarm-change", text: "something else" })
-    await until(`a new ${action} approval`, async () => (await open()).some((item: any) => item.id !== old))
+    const old = (await until(`the ${action} approval`, async () => (await open()).find((item: any) => item.id !== own.id))).id
+    for (const bad of ["/no/such/folder", "'/no/such/folder'", "~/nope", "/var/no such folder"]) await assert.rejects(api(`/session/${chat.id}/command`, { name: "swarm-change", text: bad }), /cannot be read/)
+    await api(`/session/${chat.id}/command`, { name: "swarm-change", text: "/api/users endpoints only" })
+    await until(`a new ${action} approval`, async () => (await open()).some((item: any) => item.id !== old && item.id !== own.id))
+    assert.ok((await open()).some((item: any) => item.id === own.id), "the chat's own approval was closed")
     assert.ok(!(await open()).some((item: any) => item.id === old), "an outdated approval stayed open")
     await api(`/session/${chat.id}/command`, { name: "swarm-stop", text: "" })
-    await until("the approvals to close", async () => !(await open()).length)
+    await until("the approvals to close", async () => (await open()).every((item: any) => item.id === own.id))
   }
 
+  // A change and a stop in quick succession, while a page approval is still being closed.
+  const quick = await api("/session", { location: { directory: project }, title: "Quick stop", permissions: [{ action: "webfetch", resource: "*", effect: "ask" }] })
+  await until("a free workspace", async () => { await api(`/session/${quick.id}/command`, { name: "swarm", text: "--deep Quick stop" }); return true })
+  await until("a page approval", async () => (await api(`/session/${quick.id}/permission`))[0])
+  await api(`/session/${quick.id}/command`, { name: "swarm-change", text: "again" })
+  await api(`/session/${quick.id}/command`, { name: "swarm-stop", text: "" })
+  await until("the quick stop", async () => JSON.stringify([await api(`/session/${quick.id}/inbox`), await api(`/session/${quick.id}/message`)]).includes("stopped before searching"))
+
+  // A folder the user typed is final: project files cannot send the run elsewhere again.
+  elsewhere = project
+  gate = new Promise((resolve) => { release2 = resolve })
+  const home = await api("/session", { location: { directory: join(dir, "elsewhere") }, title: "Typed folder" })
+  const heard = async () => JSON.stringify([await api(`/session/${home.id}/inbox`), await api(`/session/${home.id}/message`)])
+  await until("a free workspace", async () => { await api(`/session/${home.id}/command`, { name: "swarm", text: "STEER_STOP" }); return true })
+  await until("the other folder", async () => (await heard()).includes("Researching 2 topics."))
+  const planned = step("You prepare web research").length
+  const times = async () => (await heard()).split("Researching 2 topics.").length
+  const once = await times()
+  await api(`/session/${home.id}/command`, { name: "swarm-change", text: `"${join(dir, "elsewhere")}"` })
+  await until("the second plan", async () => await times() > once)
+  assert.equal(step("You prepare web research").length, planned + 1, "a project file overruled the folder the user typed")
+  await api(`/session/${home.id}/command`, { name: "swarm-stop", text: "" })
+  release2()
+  elsewhere = dir
+
   // Results of a plan that was replaced must not show up as results of the new one.
-  let release2 = () => {}
   gate = new Promise((resolve) => { release2 = resolve })
   const replaced = await api("/session", { location: { directory: project }, title: "Replaced" })
   const said = async () => JSON.stringify([await api(`/session/${replaced.id}/inbox`), await api(`/session/${replaced.id}/message`)])

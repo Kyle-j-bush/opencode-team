@@ -294,13 +294,14 @@ export async function registerSwarm(ctx: Plugin.Context) {
     const asked = ctx.permission.assert({ sessionID, action, resources, save, ...metadata ? { metadata } : {} }).then(() => true, () => false)
     const stopped = new Promise<boolean>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true }))
     const answer = await Promise.race([asked, stopped]) && !signal.aborted
-    // Nobody waits for it any more. Left open, it could be answered later, and refusing it would refuse newer ones too.
+    // Nobody waits for it any more. The chat's own requests carry a source and are left alone.
+    // Left open, it could be answered later, and refusing it would refuse newer ones too.
     if (signal.aborted) {
       let settled = false
       void asked.then(() => { settled = true })
       for (let tries = 0; tries < 20 && !settled; tries++) {
         const open = await ctx.permission.list({ sessionID }).catch(() => [])
-        const stale = open.find((item) => item.action === action && item.resources.join("\n") === resources.join("\n"))
+        const stale = open.find((item) => !item.source && item.action === action && item.resources.join("\n") === resources.join("\n"))
         if (stale) await ctx.permission.reply({ sessionID, requestID: stale.id, decision: "reject" }).catch(() => {})
         await Bun.sleep(50)
       }
@@ -465,6 +466,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
               return true
             }
             let project: string = ctx.location.directory
+            // The user typed the folder, so project files cannot send the run elsewhere.
+            let pinned = false
             const makePlan = async (cut: AbortSignal) => {
               const { answer } = await think(parent.id, "Research plan", {
                 mode, model: settings.model, system: planSystem,
@@ -486,7 +489,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 // One unusable answer would mean searches that do not fit the project, so it is asked again.
                 if (!found.brief.length && !found.folder && !cut.aborted) found = await read()
                 about = found.brief
-                const other = look === 0 ? await otherFolder(found.folder, project) : undefined
+                const other = look === 0 && !pinned ? await otherFolder(found.folder, project) : undefined
                 // A project file must not be able to point at places like ~/.ssh. The user can still type a hidden folder.
                 if (!other || other.split(sep).some(isHidden) || !await allowed(sessionID, "external_directory", [join(other, "*")], AbortSignal.any([cut, AbortSignal.timeout(120_000)]))) break
                 project = other
@@ -546,7 +549,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
               const attempt = new AbortController()
               const cut = AbortSignal.any([signal, attempt.signal])
               const change = async (text: string): Promise<void> => {
-                const typed = await otherFolder(text, project)
+                const path = text.replace(/^(["'])(.*)\1$/, "$2")
+                const typed = await otherFolder(path, project)
                 // The run may have moved on while the folder was looked up.
                 if (run.change !== change) {
                   if (!run.change) throw new Error(tooLate)
@@ -554,8 +558,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 }
                 if (typed) {
                   project = typed
+                  pinned = true
                   about = []
-                } else if (/^(?:~|\/\S*\/|\/\S*$)/.test(text)) {
+                } else if (/^(?:~$|~\/|\/\S+\/\S*$)/.test(path) || /^\/[^/]/.test(path) && existsSync(path.split("/", 2).join("/"))) {
                   throw new Error("That folder cannot be read. Give the full path of another folder, not your home folder or one with \"secret\" or \"credentials\" in its path.")
                 } else if (!addMeaning(text)) throw new Error("Say in a few words what to do differently.")
                 attempt.abort()
@@ -589,11 +594,13 @@ export async function registerSwarm(ctx: Plugin.Context) {
                   findings = await search(plan.lanes, cut)
                 } else if (!cut.aborted) throw refuse("Research swarm stopped because web search was not allowed.")
               }
+              if (attempt.signal.aborted) {
+                leads.length = 0
+                findings = []
+                exhausted = undefined
+              }
               if (signal.aborted && !findings.length) throw refuse("")
               if (signal.aborted || !attempt.signal.aborted) break
-              leads.length = 0
-              findings = []
-              exhausted = undefined
             }
             run.change = undefined
             // The grader reads page text but can only return checklist numbers, and the follow-up planner sees topics,
