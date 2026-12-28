@@ -228,14 +228,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
       if (!step.model.variant) event.options.reasoningEffort = step.agent === LEAD ? "xhigh" : step.mode.effort
     }
     // Project instructions must not reach the model. It keeps what it has done, and what the user said to steer it.
-    const system = { type: "text" as const, text: step.system }
-    event.system = [system]
-    if (step.model.providerID === CLAUDE) {
-      // Claude's provider takes these from its options. It may fill them in after this hook, from every part but the first.
-      event.system = [system, system]
-      event.options.claudeCodeAgent = ""
-      event.options.claudeCodeInstructions = step.system
-    }
+    event.system = [{ type: "text", text: step.system }]
     const start = { role: "user" as const, content: [{ type: "text" as const, text: step.input }] }
     event.messages = [start, ...event.messages.slice(event.messages.findIndex((message) => message.role === "user") + 1)]
     const own = [...step.files ? fileTools : [], ...Object.keys(step.tools ?? {})]
@@ -408,7 +401,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
     // A broken setting is one reason to open this, so it must not stop the form.
     const current = await configured().catch(() => undefined)
     const name = ({ providerID, id, variant }: Model) => `${providerID}/${id}${variant ? `#${variant}` : ""}`
-    const models = (await ctx.model.list()).data.map((model) => `${model.providerID}/${model.id}`).sort()
+    const models = (await ctx.model.list()).data.filter((model) => model.providerID !== CLAUDE).map((model) => `${model.providerID}/${model.id}`).sort()
     const searches = (await ctx.websearch.providers()).data.map((provider) => provider.id as string)
     const choice = (value: string, label = value) => ({ value, label })
     // opencode.json may name several searches, which are offered as one choice so that saving keeps them all.
@@ -539,6 +532,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
 
             const findings: Finding[] = []
             let exhausted: string | undefined
+            /** Pages behind Claude's search summaries. Researchers may rely on a summary without opening them. */
+            const summarized = new Set<string>()
             let readable = true
             /** One researcher and everything it finds. Its evidence is kept even if it is stopped halfway. */
             const researcher = async (chat: SessionID, leadID: SessionID, title: string, task: string, signal: AbortSignal) => {
@@ -564,6 +559,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
                   const found = await searcher.run(askProvider, query, providers, cut)
                   if (rateLimited(found.status)) exhausted = found.status
                   for (const source of found.sources) keep({ ...source })
+                  for (const link of found.links ?? []) summarized.add(link.url)
                   const results = found.links
                     ? `Claude's summary of the results. You may rely on it without opening pages; say in your findings that it came from a summary. It is not page text, so to quote something, open its page with swarm_read.\n\n${found.summary}\n\nPages:\n\n${found.links.map((link) => `${link.title}\n${link.url}`).join("\n\n")}`
                     : found.sources.map((source) => `${source.title}\n${source.url}\n${source.text}`).join("\n\n")
@@ -678,6 +674,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
               if (!attempt.signal.aborted || signal.aborted) break
               findings.length = 0
               exhausted = undefined
+              summarized.clear()
             }
             run.change = undefined
             if (!findings.length && (signal.aborted || failure.startsWith("Research swarm stopped:"))) throw signal.aborted && !failure.includes("short question") ? refuse() : new Error(failure)
@@ -701,13 +698,14 @@ export async function registerSwarm(ctx: Plugin.Context) {
             const advice = [
               about.length && `PROJECT BRIEF\n\n${about.join("\n")}\n\n`,
               answer.text && `ANSWER (not checked)\n\n${answer.text}\n\n`,
+              summarized.size && `PAGES BEHIND CLAUDE'S SEARCH SUMMARIES (not checked)\n\n${[...summarized].join("\n")}\n\n`,
             ].filter(Boolean).join("")
             await writeFile(temporary, clean(advice + result.text), { flag: "wx", mode: 0o600 })
             await rename(temporary, report)
             const count = (number: number, word: string) => `${number} ${word}${number === 1 ? "" : word.endsWith("ch") ? "es" : "s"}`
             const searches = findings.reduce((total, finding) => total + finding.searches.length, 0)
             const limited = exhausted ? " Web search was rate limited, so the research was cut short. Connecting a search provider account with /connect raises the limit." : ""
-            let summary = `Research swarm ${signal.aborted ? "stopped" : "finished"}: ${count(findings.length, "researcher")}, ${count(searches, "search")}, ${count(result.pages, "cited source")} on ${count(result.sites, "site")}.${limited}`
+            let summary = `Research swarm ${signal.aborted ? "stopped" : "finished"}: ${count(findings.length, "researcher")}, ${count(searches, "search")}, ${count(result.pages, "cited source")} on ${count(result.sites, "site")}.${limited}${summarized.size ? " Some research used Claude's search summaries, which were not checked against the pages." : ""}`
             if (signal.aborted) return tell(sessionID, summary, report)
             if (!answer.text) return tell(sessionID, `${summary} No answer could be written.`, report)
             await handOff(sessionID, question, summary, report, { text: clean(answer.text), sites: answer.sites.map(clean) }, project === ctx.location.directory ? undefined : project)
