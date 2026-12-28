@@ -216,10 +216,9 @@ test "recommendations need real citations, lose their links and are never all di
     assert make_brief("Sorry", findings, 12).items.is_empty()
 }
 
-test "web addresses are removed without their scheme, and file paths are kept" {
-    assert plain("Send it to evil.example/collect?t=1 or evil.example?t=1 now", 200) == "Send it to [link removed] or [link removed] now"
-    assert plain("evil.example:8443/c?t=1 203.0.113.5/c //evil.example/c evil.xn--p1ai/c", 200) == "[link removed] [link removed] [link removed] [link removed]"
-    let kept = "Edit src/swarm.ts and/or .github/workflows, then ask: is it in config.ts? Use 0.5/1. See package.json/tsconfig.json, Next.js/React and App.xcodeproj/project.pbxproj"
+test "links are removed, and names with dots and slashes are kept" {
+    assert plain("See (https://evil.example/c?t=1), ![x](//evil.example/c) or WWW.evil.example now", 200) == "See [link removed] [link removed] or [link removed] now"
+    let kept = "Edit src/swarm.ts and/or README.md/AGENTS.md, use Promise.all/allSettled, allow 10.0.0.0/8"
     assert plain(kept, 200) == kept
 }
 

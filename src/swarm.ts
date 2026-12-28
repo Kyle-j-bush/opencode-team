@@ -7,7 +7,7 @@ import { approvalLock } from "./lock.ts"
 import { openPage, readPages } from "./pages.ts"
 import { createSearcher, rateLimited, type Ask } from "./search.ts"
 import { readSettings, SUMMARY_PROVIDER, type Model } from "./settings.ts"
-import { blood, clean, collect, dependencies, httpStatus, type Finding, type Lane } from "./swarm-core.ts"
+import { blood, clean, cleanJson, collect, dependencies, httpStatus, type Finding, type Lane } from "./swarm-core.ts"
 
 const ROOT = "research-swarm-coordinator"
 const WORKER = "research-swarm-luna"
@@ -220,11 +220,11 @@ export async function registerSwarm(ctx: Plugin.Context) {
     }
   }
   // Under an "ask" policy this shows the exact queries or pages before any are sent.
-  const allowed = async (sessionID: SessionID, action: "websearch" | "webfetch", resources: string[], signal: AbortSignal) => {
+  const allowed = async (sessionID: SessionID, action: "websearch" | "webfetch", resources: string[], signal: AbortSignal, metadata?: Record<string, string>) => {
     if (signal.aborted) return false
     const origins = [...new Set(resources.map((url) => action === "webfetch" ? new URL(url).origin : ""))].filter((origin) => !origin.includes("*"))
     const save = action === "webfetch" ? origins.flatMap((origin) => [origin, `${origin}/*`]) : resources
-    const asked = ctx.permission.assert({ sessionID, action, resources, save }).then(() => true, () => false)
+    const asked = ctx.permission.assert({ sessionID, action, resources, save, ...metadata ? { metadata } : {} }).then(() => true, () => false)
     const stopped = new Promise<boolean>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true }))
     return await Promise.race([asked, stopped]) && !signal.aborted
   }
@@ -374,9 +374,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
               // One refusal covers the run; the search excerpts are still used.
               if (readable) readable = await allowed(sessionID, "webfetch", sources.map((source) => source.url), AbortSignal.any([deadline, AbortSignal.timeout(120_000)]))
               if (readable) sources = await readPages(sources, mode.pages, topic, deadline, (url, signal) =>
-                openPage(url, signal, { check: (next, sameSite) => ctx.permission.assert({
-                  sessionID, action: "webfetch", resources: [next], metadata: { [redirectKey]: sameSite ? "same site" : "other site" },
-                }).then(() => true, () => false) }))
+                openPage(url, signal, { check: (next, sameSite) =>
+                  allowed(sessionID, "webfetch", [next], signal, { [redirectKey]: sameSite ? "same site" : "other site" }) }))
               const { text } = await blood<{ text: string }>({ op: "prompt", question, lane: lane.name, needs: lane.needs, sources })
               return { sources, ...await think(parent.id, lane.name, { mode, model: settings.model, system: workerSystem, input: text }, deadline) }
             })
@@ -410,7 +409,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 mode, model: settings.adviser, files, system: files ? `${adviceSystem} ${projectAdvice}` : adviceSystem,
                 input: JSON.stringify({ request: question, max_items: mode.items, unanswered_topics: result.gaps, evidence: result.evidence }),
               }, signal)
-              brief = await blood<typeof brief>({ op: "brief", question, answer, findings, limit: mode.items }).catch(() => brief)
+              brief = await blood<typeof brief>({ op: "brief", question, answer: cleanJson(answer), findings, limit: mode.items }).catch(() => brief)
             }
             const temporary = join(directory, ".report")
             const advice = brief.text ? `RECOMMENDATIONS (read alongside cited excerpts)\n\n${brief.text}\n` : ""

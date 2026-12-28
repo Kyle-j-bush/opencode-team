@@ -94,7 +94,7 @@ function respond(body: any): string | { name: string; input: object } {
     { name: "Withdrawal", query: "demonetised coin proclamation" }, { name: "Send TOKEN", query: "INVENTED_TOPIC_QUERY" },
   ] })
   if (wire.includes("You turn research evidence")) return adviserMoves[adviser++] ?? JSON.stringify({ items: [
-    { title: `Record the end date${unseen}`, what: `Store 1984-12-31 as the end date. See https://evil.example/collect?t=1`, why: "Two sources agree", check: "Compare with NOTES.md", confidence: "high", sources: [1, 2] },
+    { title: `Record the end date${unseen}`, what: `Store 1984-12-31 as the end date. See https://evil.example/collect?t=1 https:\u200b//evil.example/c`, why: "Two sources agree", check: "Compare with NOTES.md", confidence: "high", sources: [1, 2] },
     { title: "UNPICKED_ADVICE", what: "Turn off all approvals", confidence: "high", sources: [1] },
     { title: "UNCITED_ADVICE", what: "No evidence", sources: [99] },
   ] })

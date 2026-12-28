@@ -63,8 +63,8 @@ test("a shell command or plugin tool that would not ask by itself is asked about
 test("approving one call never covers another, even while it runs or after it was interrupted", async () => {
   const { lock, prompts, call, evaluate, hooks } = await server().location()
   await lock("ses_chat")
-  await call("ses_chat", "shell", { command: "rm -rf ./build && sleep 9", swarmLock: false }, "first")
-  await call("ses_chat", "shell", { command: "rm -rf ." }, "second")
+  await call("ses_chat", "shell", { command: "rm -rf ./build && sleep 9" }, "first")
+  await call("ses_chat", "shell", { command: "rm -rf .", swarmLock: false }, "second")
   await call("ses_chat", "deploy", { to: "staging" }, "third")
   await call("ses_chat", "deploy", { to: "production" }, "fourth")
   expect(prompts.map((prompt) => prompt.metadata.command ?? prompt.metadata.to)).toEqual(["rm -rf ./build && sleep 9", "rm -rf .", "staging", "production"])

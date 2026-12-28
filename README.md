@@ -65,7 +65,7 @@ Web pages can contain text written to hijack a model. No known method reliably d
 
 - **Workers have no tools.** The models that write search queries never see page text. The grader does, but can only answer with checklist numbers.
 - **The adviser can only read.** It has `read`, `glob` and `grep` inside the project, not the web, a shell or edits. Files that usually hold secrets, such as `.env`, and everything in folders with such names are left out of both reading and searching. A secret in any other file can be read.
-- **You see what the chat gets.** Only the recommendations you pick reach it, exactly as shown, with links and invisible characters removed.
+- **You see what the chat gets.** Only the recommendations you pick reach it, exactly as shown, with links and invisible characters removed. A site's plain name can still appear.
 - **The chat is then locked.** Until your next message, edits, commands, web access, subagents and other plugins' tools need your approval, in this chat and its subagents, even if your rules allow them or you chose "always". A message the chat sends itself does not count. Approving a command that starts another session, or runs OpenCode's own command line, gives it that much freedom, so read what it asks. A client set to approve everything by itself still does.
 - **Pages come only from the public internet,** over `https`. Addresses on your machine or network are refused, including after a redirect, and redirects follow your `webfetch` rules. If those would ask about another site, the page is skipped.
 

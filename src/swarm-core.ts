@@ -38,6 +38,15 @@ export function clean(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u2800\p{DI}\p{Cf}\p{Co}\p{Cs}]/gu, "")
 }
 
+/** Cleans every string in a JSON answer, so an invisible character cannot split a link to get it past the Blood core. */
+export function cleanJson(answer: string): string {
+  try {
+    return JSON.stringify(JSON.parse(answer, (_key, value) => typeof value === "string" ? clean(value) : value))
+  } catch {
+    return ""
+  }
+}
+
 const tracking = /^(?:utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|yclid|ttclid|twclid|igshid|srsltid|mc_[ce]id|_hs(?:enc|mi))$/i
 
 // Package names tell the planner what "my project" is built with. Names that visibly belong to the project, a local
