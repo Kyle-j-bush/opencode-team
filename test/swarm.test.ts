@@ -2,23 +2,22 @@ import { afterAll, expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { collect, dependencies, sourcesFrom, type Lane, type Source } from "../src/swarm-core.ts"
+import { collect, dependencies, httpStatus, sourcesFrom, type Lane, type Source } from "../src/swarm-core.ts"
 
 const directory = await mkdtemp(join(tmpdir(), "swarm-test-"))
 afterAll(() => rm(directory, { recursive: true, force: true }))
 
-const waves: Lane[][] = [0, 1].map((wave) =>
-  Array.from({ length: 6 }, (_, i) => ({ name: `Topic ${wave * 6 + i}`, query: `query ${wave * 6 + i}` })))
+const lanes: Lane[] = Array.from({ length: 12 }, (_, i) => ({ name: `Topic ${i}`, query: `query ${i}`, needs: [] }))
 
 test("research runs six lanes at a time and keeps successful lanes after failure", async () => {
   let active = 0
   let peak = 0
   const evidence = [{ url: "https://example.org/", title: "", text: "A source made a statement long enough to quote." }]
-  const findings = await collect(waves, new AbortController().signal, 5_000, async (lane) => {
+  const findings = await collect(lanes, new AbortController().signal, 5_000, async (lane) => {
     if (lane.name === "Topic 2") throw new Error("worker unavailable")
     active++
     peak = Math.max(active, peak)
-    await Promise.resolve()
+    await Bun.sleep(1)
     active--
     return { sources: evidence, answer: "{}", status: "ok" }
   })
@@ -28,9 +27,27 @@ test("research runs six lanes at a time and keeps successful lanes after failure
   expect(findings.filter((item) => item.status === "ok")).toHaveLength(11)
 })
 
-test("cancelling a swarm prevents later waves from starting", async () => {  const stop = new AbortController()
+test("one slow lane does not hold up the lanes after it", async () => {
+  const slow = Promise.withResolvers<void>()
+  let others = 0
+  const findings = await collect(lanes, new AbortController().signal, 5_000, async (lane) => {
+    if (lane.name === "Topic 0") await slow.promise
+    else if (++others === 11) slow.resolve()
+    return { sources: [], answer: "", status: "ok" }
+  })
+  expect(findings.map((item) => item.lane)).toEqual(lanes.map((lane) => lane.name))
+})
+
+test("a rate limit is recognized inside a wrapped error", () => {
+  expect(httpStatus({ message: "Request failed", cause: { reason: { response: { status: 429 } } } })).toBe(429)
+  expect(httpStatus(new Error("Web search rate limited (HTTP 429)"))).toBe(429)
+  expect(httpStatus(new Error("offline"))).toBeUndefined()
+})
+
+test("cancelling a swarm prevents later lanes from starting", async () => {
+  const stop = new AbortController()
   let started = 0
-  const findings = await collect(waves, stop.signal, 5_000, async () => {
+  const findings = await collect(lanes, stop.signal, 5_000, async () => {
     started++
     await Promise.resolve()
     stop.abort()
@@ -45,7 +62,8 @@ test("search records reject code URLs and controls before reaching Luna", () => 
   const sources: Source[] = sourcesFrom([
     { url: "javascript:alert(1)", content: text },
     { url: "https://alice:secret@example.org/", content: text },
-    { url: "https://example.org/#anchor", content: "\x1b\u202e" + text },
+    // Invisible characters can spell out instructions that the user would not see when picking recommendations.
+    { url: "https://example.org/#anchor", content: "\x1b\u202e\u200b\u{e0049}\u{e0067}\ufe0f\u3164\u180b\ufff0" + text },
     { url: "https://example.org/", content: "Duplicate: " + text },
   ])
   expect(sources).toEqual([{ url: "https://example.org/", title: "example.org", text }])

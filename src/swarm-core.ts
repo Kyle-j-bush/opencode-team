@@ -1,11 +1,12 @@
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-export type Lane = { name: string; query: string }
+export type Lane = { name: string; query: string; needs: string[] }
 export type Source = { url: string; title: string; text: string }
 export type Finding = {
   lane: string
   query: string
+  needs: string[]
   sources: Source[]
   answer: string
   status: string
@@ -31,9 +32,19 @@ export async function blood<T>(input: object): Promise<T> {
   return JSON.parse(output) as T
 }
 
-// Keep search content inert in the plain-text report, including terminal and bidirectional controls.
+// Keep web content inert and fully visible: no terminal or bidirectional controls, and none of the invisible characters
+// that can hide instructions from the person reading them.
 export function clean(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+  return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u2800\p{DI}\p{Cf}\p{Co}\p{Cs}]/gu, "")
+}
+
+/** Cleans every string in a JSON answer, so an invisible character cannot split a link to get it past the Blood core. */
+export function cleanJson(answer: string): string {
+  try {
+    return JSON.stringify(JSON.parse(answer, (_key, value) => typeof value === "string" ? clean(value) : value))
+  } catch {
+    return ""
+  }
 }
 
 const tracking = /^(?:utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|yclid|ttclid|twclid|igshid|srsltid|mc_[ce]id|_hs(?:enc|mi))$/i
@@ -70,24 +81,38 @@ export function sourcesFrom(hits: readonly { url: string; title?: string; conten
   return [...sources.values()]
 }
 
+/** Finds an HTTP status in an error or in what caused it. */
+export function httpStatus(error: unknown): number | undefined {
+  for (let item = error as any, depth = 0; item && depth < 6; item = item.cause ?? item.reason, depth++) {
+    const status = Number(item.status ?? item.response?.status ?? String(item.message ?? "").match(/\b(?:HTTP|status(?: code)?[=:]?)\s+(\d{3})\b/i)?.[1])
+    if (Number.isInteger(status) && status >= 400 && status <= 599) return status
+  }
+}
+
+/** Runs six lanes at a time. A free place is filled at once, so one slow lane does not hold up the rest. */
 export async function collect(
-  waves: Lane[][],
+  lanes: Lane[],
   signal: AbortSignal,
   laneTimeout: number,
-  runLane: (lane: Lane, signal: AbortSignal) => Promise<Omit<Finding, "lane" | "query">>,
+  runLane: (lane: Lane, signal: AbortSignal) => Promise<Omit<Finding, "lane" | "query" | "needs">>,
 ): Promise<Finding[]> {
   const findings: Finding[] = []
-  for (const wave of waves) {
-    findings.push(...await Promise.all(wave.map(async (lane): Promise<Finding> => {
-      const empty: Finding = { lane: lane.name, query: lane.query, sources: [], answer: "", status: "cancelled" }
-      if (signal.aborted) return empty
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(laneTimeout)])
-      try {
-        return { lane: lane.name, query: lane.query, ...await runLane(lane, deadline) }
-      } catch {
-        return { ...empty, status: signal.aborted ? "cancelled" : deadline.aborted ? "worker timed out" : "worker failed to start or finish" }
+  let next = 0
+  const work = async () => {
+    for (let i = next++; i < lanes.length; i = next++) {
+      const { name: lane, query, needs } = lanes[i]!
+      const base = { lane, query, needs }
+      const empty: Finding = { ...base, sources: [], answer: "", status: "cancelled" }
+      if (signal.aborted) {
+        findings[i] = empty
+        continue
       }
-    })))
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(laneTimeout)])
+      findings[i] = await runLane(lanes[i]!, deadline).then((result) => ({ ...base, ...result }), () => (
+        { ...empty, status: signal.aborted ? "cancelled" : deadline.aborted ? "worker timed out" : "worker failed to start or finish" }
+      ))
+    }
   }
+  await Promise.all(Array.from({ length: 6 }, work))
   return findings
 }
