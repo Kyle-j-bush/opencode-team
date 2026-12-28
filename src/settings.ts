@@ -11,6 +11,13 @@ function parseModel(name: string, value: unknown): Model {
   return { providerID: match[1]!, id: match[2]!, ...match[3] ? { variant: match[3] } : {} }
 }
 
+/** What /swarm-settings saved goes over the options in opencode.json. A saved `null` means "leave it out", even if the file sets it. */
+export function withSaved(options: Readonly<Record<string, unknown>>, saved: unknown): Readonly<Record<string, unknown>> {
+  if (!saved) return options
+  const swarm = Object.entries({ ...options.swarm as object, ...saved as object }).filter(([, value]) => value !== null)
+  return { ...options, swarm: Object.fromEntries(swarm) }
+}
+
 /** Reads the plugin's `options.swarm` from opencode.json. A mistake is an error, not a silent fallback to another model. */
 export function readSettings(options: Readonly<Record<string, unknown>> = {}): Settings {
   const swarm = (options.swarm ?? {}) as Record<string, unknown>

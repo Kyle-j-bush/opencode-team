@@ -6,7 +6,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { approvalLock } from "./lock.ts"
 import { openPage, passages } from "./pages.ts"
 import { createSearcher, rateLimited, type Ask } from "./search.ts"
-import { CLAUDE, readSettings, type Model } from "./settings.ts"
+import { CLAUDE, readSettings, withSaved, type Model } from "./settings.ts"
 import { blood, clean, cleanJson, findQuote, httpStatus, sourceKey, type Finding, type Source } from "./swarm-core.ts"
 
 const LEAD = "research-swarm-coordinator"
@@ -29,6 +29,10 @@ const adviserPermissions = [
   { action: "swarm", resource: "*", effect: "allow" as const },
 ]
 const permissionsOf = (agent: string) => agent === ADVISER ? adviserPermissions : researchPermissions
+/** Where /swarm-settings keeps the user's choices. */
+const savedKey = "swarm-settings"
+/** Stands for "no search setting" in the settings form, whose choices must be text. */
+const openCodeSearch = "opencode-setting"
 const redirectKey = `swarm-redirect-${crypto.randomUUID()}`
 /** Marks the approvals the swarm asks for on the user's behalf. Random so that no tool input can pass for one. */
 const ownKey = `swarm-own-${crypto.randomUUID()}`
@@ -344,15 +348,17 @@ export async function registerSwarm(ctx: Plugin.Context) {
   const askProvider: Ask = async (query, providerID, signal) =>
     (await ctx.websearch.query({ query, ...providerID ? { providerID } : {} }, { signal })).data
 
+  const configured = async () => readSettings(withSaved(ctx.options, await ctx.storage.get(savedKey)))
+
   /** Fails before any work starts if a chosen model or search provider does not exist. */
   const checkSettings = async () => {
-    const settings = readSettings(ctx.options)
+    const settings = await configured()
     await readSelection()
     if (selection?.current === false) throw new Error("Web search is disabled in OpenCode, so /swarm cannot run.")
     const models = (await ctx.model.list()).data
     for (const { providerID, id, variant } of [settings.model, settings.adviser]) {
       const found = models.find((item) => item.providerID === providerID && item.id === id)
-      if (!found) throw new Error(`The swarm model ${providerID}/${id} is not available. Connect its provider, or change the plugin's swarm settings.`)
+      if (!found) throw new Error(`The swarm model ${providerID}/${id} is not available. Connect its provider, or choose another with /swarm-settings.`)
       if (variant && !found.variants?.some((item) => item.id === variant)) throw new Error(`The swarm model ${providerID}/${id} has no variant "${variant}".`)
     }
     const providers = (await ctx.websearch.providers()).data.map((provider) => provider.id as string)
@@ -361,15 +367,16 @@ export async function registerSwarm(ctx: Plugin.Context) {
     return settings
   }
 
-  /** Asks the user one question. Returns undefined if they close it, or if the signal ends it first. */
+  /** Shows the user a form. Returns undefined if they close it, or if the signal ends it first. */
   const ask = async (
-    sessionID: SessionID, title: string, field: Parameters<typeof ctx.session.form.create>[0]["fields"][number], signal: AbortSignal,
+    sessionID: SessionID, title: string, fields: Parameters<typeof ctx.session.form.create>[0]["fields"], signal: AbortSignal,
+    /** A "question" is shown as one; anything else as a form to fill in. */ kind = "question",
   ) => {
     const events = ctx.event.subscribe({ types: ["form.replied", "form.cancelled"], signal })[Symbol.asyncIterator]()
     const stopped = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }))
     let next = events.next()
     next.catch(() => {})
-    const form = await ctx.session.form.create({ sessionID, title, metadata: { kind: "question" }, fields: [field] })
+    const form = await ctx.session.form.create({ sessionID, title, metadata: { kind }, fields })
     try {
       while (!signal.aborted) {
         const event = await Promise.race([next, stopped])
@@ -396,7 +403,58 @@ export async function registerSwarm(ctx: Plugin.Context) {
     ].join("\n"))
   }
 
+  /** A form for the settings, so that nobody has to edit opencode.json to use the models they have. */
+  const chooseSettings = async (sessionID: SessionID) => {
+    // A broken setting is one reason to open this, so it must not stop the form.
+    const current = await configured().catch(() => undefined)
+    const name = ({ providerID, id, variant }: Model) => `${providerID}/${id}${variant ? `#${variant}` : ""}`
+    const models = (await ctx.model.list()).data.map((model) => `${model.providerID}/${model.id}`).sort()
+    const searches = (await ctx.websearch.providers()).data.map((provider) => provider.id as string)
+    const choice = (value: string, label = value) => ({ value, label })
+    // opencode.json may name several searches, which are offered as one choice so that saving keeps them all.
+    const searching = current?.search?.join(",")
+    // The current choice stays on the list even with a variant, which the list itself leaves out.
+    const modelField = (key: string, title: string, value?: Model) => ({
+      key, type: "string" as const, title, required: true,
+      options: [...new Set([...value ? [name(value)] : [], ...models])].map((model) => choice(model)),
+      ...value ? { default: name(value) } : {},
+    })
+    const countField = (key: string, title: string, value?: number) => ({
+      key, type: "integer" as const, title, description: "1 to 12. Leave empty to let the lead decide.", minimum: 1, maximum: 12,
+      ...value ? { default: value } : {},
+    })
+    const reply = await ask(sessionID, "Swarm settings", [
+      modelField("model", "Researcher model", current?.model),
+      modelField("adviser", "Lead and answer model", current?.adviser),
+      {
+        key: "search", type: "string", title: "Web search", required: true, default: searching ?? openCodeSearch,
+        options: [choice(openCodeSearch, "Same as OpenCode"), ...searching?.includes(",") ? [choice(searching)] : [], ...searches.map((id) => choice(id, id === CLAUDE ? "Claude (uses your Claude plan)" : id))],
+      },
+      countField("researchers", "Researchers", current?.researchers),
+      countField("deepResearchers", "Researchers with --deep", current?.deepResearchers),
+    ], AbortSignal.any([shutdown.signal, AbortSignal.timeout(600_000)]), "settings")
+    if (!reply) return tell(sessionID, "Swarm settings were not changed.")
+    const saved = {
+      model: reply.model, adviser: reply.adviser, search: reply.search === openCodeSearch ? null : String(reply.search).split(","),
+      researchers: reply.researchers ?? null, deepResearchers: reply.deepResearchers ?? null,
+    }
+    readSettings(withSaved(ctx.options, saved))
+    await ctx.storage.set(savedKey, JSON.parse(JSON.stringify(saved)))
+    tell(sessionID, "Swarm settings saved.")
+  }
+
   await ctx.command.transform((editor) => {
+    editor.add({
+      name: "swarm-settings",
+      description: "Choose the swarm's models, search and number of researchers. Add reset to go back to opencode.json.",
+      async execute({ sessionID, prompt }) {
+        if (clean(prompt.text).trim() === "reset") {
+          await ctx.storage.remove(savedKey)
+          return tell(sessionID, "Swarm settings now come from opencode.json.")
+        }
+        void chooseSettings(sessionID).catch(() => tell(sessionID, "Swarm settings could not be opened or saved."))
+      },
+    })
     editor.add({
       name: "swarm",
       description: "Research a question with a team of agents. Add --quick for one researcher, or --deep for a long, thorough run.",
@@ -569,9 +627,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 swarm_ask: async (input, toolSignal) => {
                   if (sent) return "Research has started, so decide for yourself."
                   // An unanswered question must not keep the workspace busy for good.
-                  const reply = await ask(sessionID, "What should be researched?", {
+                  const reply = await ask(sessionID, "What should be researched?", [{
                     key: "meaning", type: "string", title: "What do you mean?", custom: true, maxLength: 500, description: oneLine(input.question, 300),
-                  }, AbortSignal.any([cut, toolSignal, AbortSignal.timeout(600_000)])).catch(() => undefined)
+                  }], AbortSignal.any([cut, toolSignal, AbortSignal.timeout(600_000)])).catch(() => undefined)
                   const meaning = typeof reply?.meaning === "string" ? clean(reply.meaning).trim() : ""
                   if (!addMeaning(meaning)) {
                     failure = "Research swarm stopped before searching. Run /swarm again with a short question that names what to research."

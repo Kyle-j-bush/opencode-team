@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { readSettings } from "../src/settings.ts"
+import { readSettings, withSaved } from "../src/settings.ts"
 
 test("models and search providers come from the plugin's options", () => {
   const luna = { providerID: "openai", id: "gpt-6-luna" }
@@ -10,6 +10,14 @@ test("models and search providers come from the plugin's options", () => {
   })
   expect(readSettings({ swarm: { adviser: "anthropic/claude-opus-5-5", search: ["exa", "parallel", "exa"] } })).toEqual({
     model: luna, adviser: { providerID: "anthropic", id: "claude-opus-5-5" }, search: ["exa", "parallel"],
+  })
+})
+
+test("saved choices go over the options, and a saved null leaves a setting out", () => {
+  const options = { swarm: { model: "openai/gpt-6-luna", search: "exa", researchers: 4 } }
+  expect(withSaved(options, undefined)).toBe(options)
+  expect(readSettings(withSaved(options, { model: "github-copilot/claude-haiku-5.5", search: null, researchers: null }))).toEqual({
+    model: { providerID: "github-copilot", id: "claude-haiku-5.5" }, adviser: { providerID: "github-copilot", id: "claude-haiku-5.5" },
   })
 })
 

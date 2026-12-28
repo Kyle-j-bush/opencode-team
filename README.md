@@ -41,7 +41,9 @@ Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm
 
 ### Settings
 
-Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
+Type `/swarm-settings` to choose the researcher model, the lead model, the search and the number of researchers. It lists whatever you have connected, so with GitHub Copilot, for example, you can pick its models. OpenCode has no Copilot web search, so choose another search. `/swarm-settings reset` forgets these choices.
+
+You can also put `options` on the plugin's entry in `opencode.json`. Everything is optional, and what `/swarm-settings` saved goes over it.
 
 ```jsonc
 {
