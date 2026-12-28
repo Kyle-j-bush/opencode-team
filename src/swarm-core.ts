@@ -99,6 +99,19 @@ export function sourcesFrom(hits: readonly { url: string; title?: string; conten
   return [...sources.values()]
 }
 
+/** Addresses without text, for a search that writes its own summary: nothing in it can be quoted as a page's words. */
+export function linksFrom(hits: readonly { url: string; title?: string }[]): { url: string; title: string }[] {
+  const links = new Map<string, { url: string; title: string }>()
+  for (const hit of hits) {
+    const url = sourceKey(hit.url)
+    if (!url || links.has(url)) continue
+    const title = clean(hit.title ?? "").replace(/\n/g, " ").replace(/^Summary of all results below, written by Claude \(top source: (.*)\)$/, "$1")
+    links.set(url, { url, title: title.slice(0, 180) || new URL(url).hostname })
+    if (links.size === 8) break
+  }
+  return [...links.values()]
+}
+
 /** Finds an HTTP status in an error or in what caused it. */
 export function httpStatus(error: unknown): number | undefined {
   for (let item = error as any, depth = 0; item && depth < 6; item = item.cause ?? item.reason, depth++) {

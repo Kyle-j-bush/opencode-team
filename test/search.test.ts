@@ -46,10 +46,11 @@ test("a bad account is reported as that, without waiting, and is tried again in 
   expect((await searcher.run(ask, "q", ["a"], signal)).status).toBe("ok")
 })
 
-test("no results is not a refusal, summaries are discarded and cancelling stops the wait", async () => {
+test("no results is not a refusal, Claude's summary is kept apart from sources and cancelling stops the wait", async () => {
   const searcher = createSearcher({ spacing: 0, rest: 5_000 })
   expect((await searcher.run(async () => ({ providerID: "a", results: [] }), "q", ["a"], signal)).status).toBe("search returned no usable excerpts")
-  expect((await searcher.run(async () => hit("claude-agent"), "q", [undefined], signal)).sources).toEqual([])
+  const claude = await searcher.run(async () => hit("claude-agent"), "q", [undefined], signal)
+  expect(claude).toEqual({ sources: [], links: [{ url: "https://claude-agent.example/", title: "claude-agent.example" }], summary: "An excerpt that is long enough to quote.", status: "ok" })
   const stop = new AbortController()
   setTimeout(() => stop.abort(), 20)
   await expect(searcher.run(async () => { throw refuse(429) }, "q", ["b"], stop.signal)).rejects.toThrow()

@@ -62,9 +62,9 @@ Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
 }
 ```
 
-- **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. `model` reads the project and does the research. `adviser` leads it and writes the answer, so a stronger model there helps most. Without a variant, OpenAI models run at `high` effort (`xhigh` for the lead and with `--deep`); other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model. Models from `claude-agent` do not work yet, because OpenCode 2.6 does not pass them the swarm's instructions.
+- **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. `model` reads the project and does the research. `adviser` leads it and writes the answer, so a stronger model there helps most. Without a variant, OpenAI models run at `high` effort (`xhigh` for the lead and with `--deep`); other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model. Claude models (`claude-agent/haiku` and the rest) work too; Claude Code adds its own prompt around the swarm's instructions, which can include your account email and project folder.
 - **Researchers:** `researchers` sets how many a plain `/swarm` sends in its first round, and `deepResearchers` the same for `--deep`. The lead may send as many again to follow up. Without them the lead chooses, up to 10, or 24 with `--deep`. `--quick` always sends one.
-- **Search** without this setting follows OpenCode's own `websearch.provider`. If that is `"random"`, the swarm takes the available providers in turn. Claude's search is always skipped, because it returns a written summary instead of page text.
+- **Search** without this setting follows OpenCode's own `websearch.provider`. If that is `"random"`, the swarm takes the available providers in turn. Claude's search (`claude-agent`) uses your Claude plan, so it is only used if you name it here. It returns a written summary instead of page text. Researchers may rely on that summary without opening pages, but can only quote a page they opened.
 - The `coordinator` and `reviewer` agents take their model from OpenCode's own `agents` setting.
 
 ### Prompt injection

@@ -1,5 +1,5 @@
-import { SUMMARY_PROVIDER } from "./settings.ts"
-import { httpStatus, sourcesFrom, type Source } from "./swarm-core.ts"
+import { CLAUDE } from "./settings.ts"
+import { clean, httpStatus, linksFrom, sourcesFrom, type Source } from "./swarm-core.ts"
 
 type Hits = { providerID: string; results: Parameters<typeof sourcesFrom>[0] }
 export type Ask = (query: string, providerID: string | undefined, signal: AbortSignal) => Promise<Hits>
@@ -35,7 +35,7 @@ export function createSearcher({ rest = 60_000, quotaRest = 15 * 60_000, spacing
       for (const [id, { status }] of rests) if (status !== 429) rests.delete(id)
     },
     /** Tries the providers in turn, starting with a different one each time. `undefined` is OpenCode's own choice. */
-    async run(ask: Ask, query: string, providers: (string | undefined)[], signal: AbortSignal): Promise<{ sources: Source[]; status: string }> {
+    async run(ask: Ask, query: string, providers: (string | undefined)[], signal: AbortSignal): Promise<{ sources: Source[]; links?: { url: string; title: string }[]; summary?: string; status: string }> {
       const start = turn++
       for (let waited = false; ; waited = true) {
         let status = providers.length ? failed() : "no web search provider is available"
@@ -52,8 +52,10 @@ export function createSearcher({ rest = 60_000, quotaRest = 15 * 60_000, spacing
           await pause(slot - performance.now(), signal)
           try {
             const { providerID: used, results } = await ask(query, providerID, signal)
-            if (used === SUMMARY_PROVIDER) return { sources: [], status: "search returned a summary instead of page text; choose another websearch provider" }
-            const sources = sourcesFrom(results)
+            const links = used === CLAUDE ? linksFrom(results) : []
+            const summary = clean(results.find((result) => result.content)?.content ?? "").trim().slice(0, 4_000)
+            if (links.length) return { sources: [], links, summary, status: "ok" }
+            const sources = used === CLAUDE ? [] : sourcesFrom(results)
             if (sources.length) return { sources, status: "ok" }
             answered = true
             status = EMPTY
