@@ -32,6 +32,8 @@ Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a 
 4. **Advise.** Blood checks every quote against its source, keeps each distinct excerpt and counts each page once. An adviser turns the evidence into recommendations: what to do, why, how to check it and how sure it is. If your request is about your own project, it reads the project first.
 5. **You pick.** The chat asks which recommendations it may use, then continues your request with those. Close the question to share none.
 
+While it runs, the chat gets a short line at each stage, and OpenCode lists the running workers under the chat like any other subagents, for example "Topic 2 of 6". Stopping one of them there stops the whole swarm, like `/swarm-stop`. If a model request fails for a moment, it is tried up to three more times.
+
 Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). They hold the recommendations, each topic with what is still open, what was searched, and the quotes. Exact quotes establish where a claim came from, not whether it is true.
 
 ### Settings

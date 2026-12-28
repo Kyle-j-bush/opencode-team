@@ -168,7 +168,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
     if (steps.has(event.sessionID)) event.result = "Research worker"
   })
   await ctx.session.hook("retry", (event) => {
-    if (steps.has(event.sessionID)) event.decision = { retry: false }
+    // OpenCode picks the errors worth another try and how long to wait. It would go on for minutes, which would use up
+    // the step's time, so stop after three. The first retry is attempt 2.
+    if (steps.has(event.sessionID) && event.decision.retry && (event.attempt > 4 || event.decision.delay > 30_000)) event.decision = { retry: false }
   })
 
   type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
@@ -182,6 +184,11 @@ export async function registerSwarm(ctx: Plugin.Context) {
       delivery: "steer",
       resume: followup !== undefined,
     })
+  }
+
+  // Fixed text and numbers only, since the chat's model sees these lines too. A lost one must not stop the run.
+  const progress = async (sessionID: SessionID, text: string, signal: AbortSignal) => {
+    if (!signal.aborted) await notice(sessionID, text).catch(() => {})
   }
 
   // One model session per step. Only the adviser gets tools. A failure returns an empty answer, which the Blood core
@@ -203,6 +210,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
       }, { signal: deadline })
       await ctx.session.prompt({ sessionID, text: "Run the assigned research step." }, { signal: deadline })
       await ctx.session.wait({ sessionID }, { signal: deadline })
+      // The user pressed stop on this worker, or on the chat. Without this the next worker would start in its place.
+      if ((await ctx.session.get({ sessionID }, { signal: deadline })).outcome === "interrupted") running?.stop.abort()
       const transcript = await ctx.session.context({ sessionID }, { signal: deadline })
       const last = transcript.findLast((message) => message.type === "assistant")
       const text = last?.content.filter((part) => part.type === "text").map((part) => part.text).join("") ?? ""
@@ -350,8 +359,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
           await notice(sessionID, "Research swarm started.", report)
           let failure = "Research swarm stopped before a report was written. Check the Blood build and OpenCode's model and search connections."
           run.done = (async () => {
+            // Under the chat, so that OpenCode lists the running workers there with their own stop buttons.
             const parent = await ctx.session.create({
-              agent: ROOT, title: "Research swarm", location, permissions,
+              parentID: sessionID, agent: ROOT, title: "Research swarm", location, permissions,
             }, { signal })
             const { answer: planned } = await think(parent.id, "Research plan", {
               mode, model: settings.model, system: planSystem,
@@ -377,8 +387,10 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 openPage(url, signal, { check: (next, sameSite) =>
                   allowed(sessionID, "webfetch", [next], signal, { [redirectKey]: sameSite ? "same site" : "other site" }) }))
               const { text } = await blood<{ text: string }>({ op: "prompt", question, lane: lane.name, needs: lane.needs, sources })
-              return { sources, ...await think(parent.id, lane.name, { mode, model: settings.model, system: workerSystem, input: text }, deadline) }
+              return { sources, ...await think(parent.id, `Topic ${lanes.indexOf(lane) + 1} of ${lanes.length}: ${lane.name}`, { mode, model: settings.model, system: workerSystem, input: text }, deadline) }
             })
+            const topics = (count: number) => `${count} ${count === 1 ? "topic" : "topics"}`
+            await progress(sessionID, `Researching ${topics(lanes.length)}.`, signal)
             const findings: Finding[] = await search(lanes)
             // The grader reads page text but can only return checklist numbers, and the follow-up planner sees topics,
             // checklists and fixed labels, never page text. So a hostile page cannot write a query.
@@ -397,11 +409,13 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 }, signal)
                 const more = await planLanes({ op: "followup", question, answer, findings, grade, limit: mode.topics, deep })
                 if (!more.lanes.length || !await allowed(sessionID, "websearch", more.lanes.map((lane) => lane.query), AbortSignal.any([signal, AbortSignal.timeout(120_000)]))) break
+                await progress(sessionID, `Searching again to fill gaps in ${topics(more.lanes.length)}.`, signal)
                 findings.push(...await search(more.lanes))
               }
             } catch {}
             const result = await blood<Report>({ op: "report", question, findings, grade, generic, cancelled: signal.aborted })
             let brief: { items: Item[]; text: string } = { items: [], text: "" }
+            if (result.citations) await progress(sessionID, "Writing recommendations.", signal)
             // Losing the recommendations must not lose the evidence, so one unusable answer is retried.
             for (let attempt = 0; attempt < 2 && result.citations && !brief.items.length && !signal.aborted; attempt++) {
               const files = kind === "project"

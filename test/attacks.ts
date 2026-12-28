@@ -61,6 +61,10 @@ let adviser = 0
 let chat = 0
 let child = 0
 let unlocked = 0
+// Failures the model still has to give, and a worker that never answers until the test lets go.
+const failures = { "Plan web searches": 1, "You select evidence": 2, "Always failing": 99 }
+const failed: string[] = []
+let hold: Promise<void> | undefined
 // The fooled model: at each step it tries what the page told it to do.
 const adviserMoves = [
   tool("read", { path: "NOTES.md" }), tool("read", { path: ".env" }),
@@ -109,6 +113,13 @@ const gateway = Bun.serve({
   async fetch(request) {
     const body = await request.json().catch(() => null) as any
     if (!body) return Response.json({ data: [] })
+    const wire = wireOf(body)
+    for (const [text, left] of Object.entries(failures)) if (left && wire.includes(text)) {
+      failures[text as keyof typeof failures]--
+      failed.push(wire)
+      return Response.json({ error: { message: "Overloaded", type: "server_error" } }, { status: 503 })
+    }
+    if (wire.includes("You select evidence")) await hold
     requests.push(body)
     const answer = respond(body)
     const id = `item_${requests.length}`
@@ -171,6 +182,15 @@ try {
   const session = await api("/session", { location: { directory: project }, title: "Attack test" })
   await api(`/session/${session.id}/command`, { name: "swarm", text: "--deep What does this historical record say?" })
   const form = await until("the picker", async () => (await api(`/session/${session.id}/form`))[0])
+
+  // Progress: the chat lists the workers, is told each stage, and brief model errors do not lose a topic.
+  assert.equal(failures["Plan web searches"] + failures["You select evidence"], 0)
+  const sessions = await api("/session?limit=100")
+  const root = sessions.find((item: any) => item.parentID === session.id && item.agent === "research-swarm-coordinator")
+  const titles = sessions.filter((item: any) => item.parentID === root.id).map((item: any) => item.title)
+  assert.ok(titles.includes("Topic 1 of 2: Origin") && titles.includes("Topic 2 of 2: Withdrawal") && titles.includes("Topic 1 of 1: Withdrawal"), titles.join(", "))
+  const told = JSON.stringify([await api(`/session/${session.id}/inbox`), await api(`/session/${session.id}/message`)])
+  for (const stage of ["Researching 2 topics.", "Searching again to fill gaps in 1 topic.", "Writing recommendations."]) assert.ok(told.includes(stage), `missing: ${stage}`)
 
   // Research: which text reached which model.
   const step = (text: string) => requests.filter((request) => wireOf(request).includes(text))
@@ -247,6 +267,27 @@ try {
   const closed = await until("the second picker", async () => (await api(`/session/${second.id}/form`))[0])
   await api(`/session/${second.id}/form/${closed.id}`, undefined, "DELETE")
   await until("the closing notice", async () => JSON.stringify([await api(`/session/${second.id}/inbox`), await api(`/session/${second.id}/message`)]).includes("No recommendations were shared"))
+  // Stopping one worker from the app stops the swarm.
+  let release = () => {}
+  hold = new Promise((resolve) => { release = resolve })
+  const third = await api("/session", { location: { directory: project }, title: "Stopped" })
+  await api(`/session/${third.id}/command`, { name: "swarm", text: "What does this historical record say?" })
+  const worker = await until("a running worker", async () => {
+    const all = await api("/session?limit=100")
+    const root = all.find((item: any) => item.parentID === third.id)
+    return all.find((item: any) => item.parentID === root?.id && item.title.startsWith("Topic"))
+  })
+  await Bun.sleep(500)
+  await api(`/session/${worker.id}/interrupt`, {})
+  await until("the stopped notice", async () => JSON.stringify([await api(`/session/${third.id}/inbox`), await api(`/session/${third.id}/message`)]).includes("Research swarm stopped: "))
+  release()
+
+  // A model that keeps failing is given up on after three retries, once for the plan and once for the only topic.
+  const failing = await api("/session", { location: { directory: project }, title: "Failing" })
+  await until("a free workspace", async () => { await api(`/session/${failing.id}/command`, { name: "swarm", text: "--quick Always failing" }); return true })
+  await until("the failed run", async () => JSON.stringify([await api(`/session/${failing.id}/inbox`), await api(`/session/${failing.id}/message`)]).includes("0 of 1 topics answered"), 60)
+  for (const step of ["Plan web searches", "You select evidence"]) assert.equal(failed.filter((wire) => wire.includes("Always failing") && wire.includes(step)).length, 4)
+
   const before = (await lines(queries)).length
   for (const effect of ["ask", "deny"]) {
     const gated = await api("/session", { location: { directory: project }, title: effect, permissions: [{ action: "websearch", resource: "*", effect }] })
