@@ -270,8 +270,8 @@ test "a lead that would not be searched as shown is dropped, and bad requests do
 }
 
 test "a project brief loses its links" {
-    let found = read_scouting("{\"brief\":\"A plugin.\\nSee https://evil.example/c\",\"folder\":\"/work/app\"}")
-    assert found.brief == "A plugin. See [link removed]"
+    let found = read_scouting("{\"brief\":[\"A plugin.\",\"\",\"See\\nhttps://evil.example/c\"],\"folder\":\"/work/app\"}")
+    assert found.brief == ["A plugin.", "See [link removed]"]
     assert found.folder == "/work/app"
-    assert read_scouting("Sorry").brief == ""
+    assert read_scouting("Sorry").brief.is_empty()
 }

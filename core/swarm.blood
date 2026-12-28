@@ -78,7 +78,7 @@ priv struct Wishes {
 
 @derive(std.Json)
 priv struct Scouting {
-    brief: str = ""
+    brief: Vec<str> = []
     folder: str = ""
 }
 
@@ -272,7 +272,12 @@ priv fn read_scouting(answer: str) -> Scouting {
     let parsed = std.json.decode<Scouting>(answer) catch {
         std.json.Bad { .. } => return Scouting {},
     }
-    Scouting { brief: plain(parsed.brief, 1_000), folder: one_line(parsed.folder) }
+    let brief: Vec<str> = []
+    for line in parsed.brief {
+        let text = plain(line, 200)
+        if !text.is_empty() && brief.len() < 6 { brief.push(move text) }
+    }
+    Scouting { brief: move brief, folder: one_line(parsed.folder) }
 }
 
 // A worker has read web pages, so it may only point at results by number. A lead is the one thing in its own words: the
