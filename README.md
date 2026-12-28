@@ -28,7 +28,7 @@ Run `/swarm <question>` in the OpenCode desktop app with GPT-6 Luna (`openai/gpt
 
 These are limits, not targets. A simple question takes under a minute.
 
-1. **Read the project.** If your question is about your own project, an agent reads it first and writes a brief: what it is, how it works and what looks weak. If the files say the project lives in another folder, it reads that one, under your `external_directory` rules.
+1. **Read the project.** If your question is about your own project, an agent reads it first and writes a brief: what it is, how it works and what looks weak. Open "Swarm: reading the project" to see it. If the files say the project lives in another folder, it reads that one, under your `external_directory` rules.
 2. **Lead.** A lead agent works out what it needs to know, sends researchers in parallel, reads what they bring back and sends more until it has enough. If your question only says "this" or "it" without naming anything, it asks you first.
 3. **Research.** Each researcher searches, opens pages, thinks, searches again and follows what it finds. It saves exact quotes as evidence. A quote must be on a page it saw, word for word.
 4. **Advise.** Another agent turns the evidence into a short answer and recommendations: what to do, why, how to check it and how sure it is. If your request is about your own project, it reads the project too.
