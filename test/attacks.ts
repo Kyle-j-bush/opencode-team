@@ -388,6 +388,15 @@ try {
   await api(`/session/${answered.id}/form/${picker.id}/reply`, { answer: { picks: [] } })
   await until("the chat to continue", async () => step("Continue that request now")[resumes])
   assert.ok(!wireOf(step("Continue that request now")[resumes]).includes("SHORT_ANSWER"), "an unticked short answer reached the chat")
+  // The short answer on its own locks the chat too.
+  const alone = await vague("Answer only")
+  await api(`/session/${alone.id}/form/${alone.form}/reply`, { answer: { meaning: "the coin history" } })
+  const only = await until("its picker", async () => (await api(`/session/${alone.id}/form`)).find((item: any) => item.fields[0].key === "picks"))
+  chat = 0
+  await api(`/session/${alone.id}/form/${only.id}/reply`, { answer: { picks: ["answer"] } })
+  const held = await until("an approval after the short answer alone", async () => (await api(`/session/${alone.id}/permission`))[0])
+  assert.equal(held.action, "shell")
+  await api(`/session/${alone.id}/permission/${held.id}/reply`, { decision: "reject" })
 
   const before = (await lines(queries)).length
   for (const effect of ["ask", "deny"]) {

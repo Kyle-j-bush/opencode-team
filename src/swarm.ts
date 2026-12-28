@@ -484,7 +484,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 mode, model: settings.adviser, files, system: files ? `${adviceSystem} ${projectAdvice}` : adviceSystem,
                 input: JSON.stringify({ request: question, max_items: mode.items, unanswered_topics: result.gaps, evidence: result.evidence }),
               }, signal)
-              brief = await blood<Brief>({ op: "brief", question, answer: cleanJson(answer), findings, limit: mode.items }).catch(() => brief)
+              const written = await blood<Brief>({ op: "brief", question, answer: cleanJson(answer), findings, limit: mode.items }).catch(() => brief)
+              // A failed second try must not erase a short answer the first one gave.
+              if (written.items.length || written.answer) brief = written
             }
             const temporary = join(directory, ".report")
             const advice = [

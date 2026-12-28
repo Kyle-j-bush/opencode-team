@@ -30,7 +30,7 @@ Run `/swarm <question>` in OpenCode with GPT-6 Luna (`openai/gpt-6-luna`) and a 
 2. **Search and read.** Six topics run at a time. `--deep` also opens the best results and keeps the parts about the topic, without scripts, menus or text hidden in the page's HTML. A worker with no tools then picks exact quotes.
 3. **Grade and fill gaps.** A separate worker grades all evidence against the checklists. Each round gives unfinished topics one more search, aimed at what is still missing, and stops early when nothing is left to fill. `--deep` also looks for a second site behind every answer.
 4. **Advise.** Blood checks every quote against its source, keeps each distinct excerpt and counts each page once. An adviser turns the evidence into a short answer and recommendations: what to do, why, how to check it and how sure it is. If your request is about your own project, it reads the project first.
-5. **You pick.** A pop-up shows the short answer and the recommendations. Tick what the chat may use, and it continues your request with those. Ticking the short answer posts it in the chat. Close the pop-up to share nothing.
+5. **You pick.** A pop-up shows the short answer and the recommendations. Tick what the chat may use, and it continues your request with those. If you tick the short answer, the chat is told to start its reply with it. Close the pop-up to share nothing.
 
 While it runs, an idle chat gets a short line at each stage, and OpenCode lists the running workers under the chat like any other subagents, for example "Topic 2 of 6". Stopping one of them there stops the whole swarm, like `/swarm-stop`. Stopping the chat itself does not. If a model request fails for a moment, it is tried up to three more times.
 
@@ -125,6 +125,7 @@ bun run report /path/to/project/.plan/scoreboard.jsonl
 
 - Files a worker reads or edits only through shell commands (`cat`, `sed`) aren't tracked.
 - Workers belong to one chat.
+- Moving a chat while the swarm is asking you something loses the question. Run `/swarm-stop`, then ask again.
 - The scoreboard doesn't record whether tests passed.
 - A worker that leaves a script running in the background is scored before the script ends.
 - A compaction in the middle of a task makes its turn and token counts too low.

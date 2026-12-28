@@ -141,7 +141,7 @@ priv struct Suggestion {
 @derive(std.Json)
 priv struct Advice {
     answer: str = ""
-    items: Vec<Suggestion>
+    items: Vec<Suggestion> = []
 }
 
 @derive(std.Json)
@@ -556,7 +556,8 @@ priv fn make_brief(answer: str, findings: Vec<Finding>, limit: u64) -> Brief {
 // Text that may reach the user's chat: one line, bounded, and without links, which could carry data out when opened.
 priv fn plain(input: str, limit: u64) -> str {
     let words: Vec<str> = []
-    for word in one_line(input).split(" ") {
+    // With a space after it, "<" cannot start a tag such as an image that loads from an address.
+    for word in one_line(input.replace("<", "< ")).split(" ") {
         if word.is_empty() { continue }
         if is_link(word) {
             words.push("[link removed]")
@@ -580,7 +581,8 @@ priv fn plain(input: str, limit: u64) -> str {
 // What a client could turn into something to open. A bare "example.com/page" stays: it is not a link, and it cannot be
 // told apart from "README.md/AGENTS.md" or "Promise.all/allSettled".
 priv fn is_link(word: str) -> bool {
-    word.contains("://") || word.contains("](") || word.lower().contains("www.")
+    let low = word.lower()
+    low.contains("://") || low.contains("](") || low.contains("www.") || low.contains("http:") || low.contains("https:")
 }
 
 priv fn site_of(url: str) -> str {
