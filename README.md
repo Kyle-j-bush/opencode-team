@@ -53,7 +53,8 @@ Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
         "swarm": {
           "model": "openai/gpt-6-luna",          // researchers
           "adviser": "openai/gpt-6.2-sol#high",  // lead and recommendations; same as model if left out
-          "search": ["exa", "parallel"]          // one provider or several, used in turn
+          "search": ["exa", "parallel"],         // one provider or several, used in turn
+          "researchers": 4                       // sent at first by a plain /swarm, 1 to 12
         }
       }
     }
@@ -62,6 +63,7 @@ Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
 ```
 
 - **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. `model` reads the project and does the research. `adviser` leads it and writes the recommendations, so a stronger model there helps most. Without a variant, OpenAI models run at `high` effort (`xhigh` for the lead and with `--deep`); other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model. Models from `claude-agent` do not work yet, because OpenCode 2.6 does not pass them the swarm's instructions.
+- **Researchers** sets how many a plain `/swarm` sends in its first round. The lead may send as many again to follow up. Without it, the lead chooses, up to 10. `--quick` and `--deep` ignore it.
 - **Search** without this setting follows OpenCode's own `websearch.provider`. If that is `"random"`, the swarm takes the available providers in turn. Claude's search is always skipped, because it returns a written summary instead of page text.
 - The `coordinator` and `reviewer` agents take their model from OpenCode's own `agents` setting.
 

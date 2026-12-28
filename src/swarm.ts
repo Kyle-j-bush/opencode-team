@@ -131,7 +131,7 @@ const TOOLS = [
   ["swarm_quote", "Save an exact quote as evidence.", { url: text("The page's address, exactly as searched or read."), quote: text("24 to 500 characters copied exactly from one passage of that page.") }],
   ["swarm_brief", "Save what you learned about the project.", { kind: text("project, decision or facts"), brief: { type: "array" as const, items: text("One sentence.") }, folder: text("Another folder to read, or empty.") }],
   ["swarm_advice", "Save your short answer and recommendations.", { answer: text("The short answer."), items: { type: "array" as const, items: { type: "object" as const, properties: { title: text("Short name."), what: text("The recommendation."), why: text("The evidence."), check: text("How to verify it."), confidence: text("high, medium or low"), sources: { type: "array" as const, items: { type: "number" as const } } }, required: ["title", "what", "sources"], additionalProperties: false } } }],
-  ["swarm_research", "Send researchers to work at the same time, and wait for their findings.", { description: text("A few words for the user on what this round is after."), tasks: { type: "array" as const, minItems: 1, maxItems: 6, items: { type: "object" as const, properties: { title: text("Three to six words."), task: text("Everything the researcher needs to know.") }, required: ["title", "task"], additionalProperties: false } } }],
+  ["swarm_research", "Send researchers to work at the same time, and wait for their findings.", { description: text("A few words for the user on what this round is after."), tasks: { type: "array" as const, minItems: 1, maxItems: 12, items: { type: "object" as const, properties: { title: text("Three to six words."), task: text("Everything the researcher needs to know.") }, required: ["title", "task"], additionalProperties: false } } }],
   ["swarm_ask", "Ask the user what their request is about. Only before any research.", { question: text("One short question.") }],
 ] as const
 
@@ -462,13 +462,16 @@ export async function registerSwarm(ctx: Plugin.Context) {
         const input = clean(prompt.text).trim()
         const flag = input.match(/^--(quick|deep)(?=\s|$)/)?.[1] as "quick" | "deep" | undefined
         let question = flag ? input.slice(flag.length + 2).trim() : input
-        const mode = modes[flag ?? "normal"]
+        let mode = modes[flag ?? "normal"]
         if (!question || Buffer.byteLength(question) > 2_000) throw new Error("Give /swarm a question of up to 2,000 bytes.")
         const run: Run = { owner: sessionID, stop: new AbortController() }
         runs.set(folder, run)
         const signal = run.stop.signal
         try {
           const settings = await checkSettings()
+          // The setting is for a plain /swarm: that many at first, and as many again to follow up.
+          const first = flag ? 0 : settings.researchers ?? 0
+          if (first) mode = { ...mode, researchers: first * 2 }
           const providers = await searchProviders(settings.search)
           searcher.newRun()
           await mkdir(state, { recursive: true, mode: 0o700 })
@@ -601,9 +604,10 @@ export async function registerSwarm(ctx: Plugin.Context) {
               let sent = 0
               const tools: Record<string, Tool> = {
                 swarm_research: async (input, toolSignal) => {
-                  const tasks = (Array.isArray(input.tasks) ? input.tasks : []).slice(0, Math.min(6, mode.researchers - sent))
+                  const tasks = (Array.isArray(input.tasks) ? input.tasks : []).slice(0, Math.min(12, mode.researchers - sent))
                     .map((item: { title?: unknown; task?: unknown }) => ({ title: oneLine(item?.title, 80) || "Research", task: clean(String(item?.task ?? "")).slice(0, 4_000) }))
                   if (!tasks.length) return "No researchers left. Write your answer now."
+                  if (!sent && tasks.length < first) throw new Error(`Send ${first} researchers in your first round, each with a different task.`)
                   sent += tasks.length
                   const stop = AbortSignal.any([cut, toolSignal])
                   await progress(sessionID, `Sent ${tasks.length} ${tasks.length === 1 ? "researcher" : "researchers"}. Open "Research swarm" under this chat to watch.`, stop)
@@ -627,7 +631,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
               }
               return work(sessionID, "Research swarm", {
                 agent: LEAD, mode, model: settings.adviser, system: leadSystem, minutes: mode.minutes, tools,
-                input: [question, ...kind === "project" && about.length ? [`About the project:\n${about.map((line) => `- ${line}`).join("\n")}`] : [], `You can send up to ${mode.researchers} ${mode.researchers === 1 ? "researcher" : "researchers"}.`].join("\n\n"),
+                input: [question, ...kind === "project" && about.length ? [`About the project:\n${about.map((line) => `- ${line}`).join("\n")}`] : [], first ? `Send exactly ${first} researchers in your first round, each with a different task. You can send up to ${mode.researchers} in all.` : `You can send up to ${mode.researchers} ${mode.researchers === 1 ? "researcher" : "researchers"}.`].join("\n\n"),
               }, cut, (id) => { leadID = id; started(id) })
             }
 
