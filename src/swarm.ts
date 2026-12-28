@@ -1,8 +1,8 @@
 import type { Plugin } from "@opencode/plugin"
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, rename, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join, relative, resolve, sep } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { approvalLock } from "./lock.ts"
 import { openPage, readPages } from "./pages.ts"
 import { createSearcher, rateLimited, type Ask } from "./search.ts"
@@ -18,10 +18,15 @@ const fileTools = ["read", "glob", "grep"]
 const secrets = ["*.env", "*.env.*", "*.pem", "*.key", "*.p12", "*.npmrc", "*.netrc", "*id_rsa*", "*id_ed25519*", "*credentials*", "*secret*"]
 const adviserPermissions = [
   ...permissions,
-  ...fileTools.map((action) => ({ action, resource: "*", effect: "allow" as const })),
+  // Once the chat has changed folder, OpenCode counts the project itself as external. The hooks limit this to the project.
+  ...[...fileTools, "external_directory"].map((action) => ({ action, resource: "*", effect: "allow" as const })),
   ...secrets.map((resource) => ({ action: "read", resource, effect: "deny" as const })),
 ]
 const redirectKey = `swarm-redirect-${crypto.randomUUID()}`
+// Folder names count too, but only inside the project: a project may itself live in a folder called "secret".
+const isSecret = (root: string, path: string) => relative(root, resolve(root, path)).toLowerCase().split(sep)
+  .some((part) => secrets.some((glob) => new Bun.Glob(glob).match(part)))
+const isInside = (root: string, path: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep)
 export const isSwarmAgent = (agent?: string) => agent === ROOT || agent === WORKER || agent === ADVISER
 const planSystem = [
   "Plan web searches for the user's research question.",
@@ -84,24 +89,24 @@ const modes = {
   deep: { atLeast: 10, topics: 12, rounds: 4, pages: 3, effort: "xhigh", items: 10, minutes: 10 },
 }
 type Mode = (typeof modes)[keyof typeof modes]
-type Step = { mode: Mode; model: Model; system: string; input: string; files?: boolean }
+type Step = { mode: Mode; model: Model; system: string; input: string; /** The project folder the adviser may read. */ files?: string }
 type Plan = { lanes: Lane[]; generic: boolean; kind: string }
 type Report = { text: string; citations: number; pages: number; sites: number; topics: number; gaps: string[]; evidence: object[] }
 type Item = { title: string; what: string; why: string; check: string; confidence: string; sites: string[] }
 
-// Shared across locations on this server, since the providers count all of them together.
+// Kept between runs, so a provider that refused lately stays rested.
 const searcher = createSearcher()
+// Each location loads its own copy of this file. Moving a chat moves its running workers with it, and the new location's
+// copy must know them, so these live outside the file: steps by worker, and runs by project folder.
+type Run = { owner: string; stop: AbortController; done?: Promise<void> }
+const shared = globalThis as { [key: symbol]: { steps: Map<string, Step>; runs: Map<string, Run> } | undefined }
+const { steps, runs } = shared[Symbol.for("opencode-team/swarm")] ??= { steps: new Map(), runs: new Map() }
 
 export async function registerSwarm(ctx: Plugin.Context) {
-  const location = { directory: ctx.location.directory }
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode", "research-swarm")
-  const steps = new Map<string, Step>()
-  // Folder names count too, but only inside the project: a project may itself live in a folder called "secret".
-  const isSecret = (path: string) => relative(location.directory, resolve(location.directory, path)).toLowerCase().split(sep)
-    .some((part) => secrets.some((glob) => new Bun.Glob(glob).match(part)))
   const lock = await approvalLock(ctx)
   const shutdown = new AbortController()
-  let running: { owner: string; stop: AbortController; done?: Promise<void> } | undefined
+  const folder = ctx.location.directory
   // OpenCode applies the websearch setting after plugins load, so it is read at the first /swarm instead of here.
   let selection: { current: string | false | undefined } | undefined
   const readSelection = async () => {
@@ -122,16 +127,27 @@ export async function registerSwarm(ctx: Plugin.Context) {
   })
 
   // Your own OpenCode rules are applied after an agent's, so a broad allow there must not give a worker tools.
-  await ctx.tool.hook("execute.before", (event) => {
+  await ctx.tool.hook("execute.before", async (event) => {
     const step = steps.get(event.sessionID)
     if (!step && !isSwarmAgent(event.agent)) return
     if (!step?.files || event.codemode || !fileTools.includes(event.tool)) throw new Error("Research workers cannot use this tool.")
+    // Workers start in the folder the chat last changed to, and permissions name files relative to that. So pin every
+    // path to the project before OpenCode reads it.
+    const input = event.input as { path?: string }
+    const path = resolve(step.files, input.path ?? ".")
+    if (!isInside(step.files, path)) throw new Error("Only files inside the project can be read.")
+    if (isSecret(step.files, path)) throw new Error("This file may hold secrets and cannot be read.")
+    // The same again for what a link points to.
+    const [root, real] = await Promise.all([realpath(step.files), realpath(path).catch(() => { throw new Error("File not found.") })])
+    if (!isInside(root, real) || isSecret(root, real)) throw new Error("This link points to a file that cannot be read.")
+    event.input = { ...input, path }
   })
   // A search with an explicit path or pattern also looks inside ignored files, and its permission does not name them.
   await ctx.tool.hook("execute.after", (event) => {
-    if (!steps.get(event.sessionID)?.files || event.tool !== "grep" || event.status !== "completed") return
+    const root = steps.get(event.sessionID)?.files
+    if (!root || event.tool !== "grep" || event.status !== "completed") return
     const matches = (event.result.output ?? []) as { entry: { path: string }; line: number; text: string }[]
-    const output = matches.filter((match) => !isSecret(match.entry.path))
+    const output = matches.filter((match) => !isSecret(root, resolve(folder, match.entry.path)))
     event.result = { output, content: output.map((match) => `${match.entry.path}:${match.line}: ${match.text}`).join("\n") || "No matches found" }
   })
   await ctx.permission.hook("evaluate", (event) => {
@@ -140,8 +156,10 @@ export async function registerSwarm(ctx: Plugin.Context) {
     const redirect = event.metadata?.[redirectKey]
     if (redirect && event.effect === "ask") event.effect = redirect === "same site" ? "allow" : "deny"
     if (!isSwarmAgent(event.agent) && !steps.has(event.sessionID)) return
-    const secret = event.action === "read" && event.resources.some(isSecret)
-    if (secret || !steps.get(event.sessionID)?.files || !fileTools.includes(event.action)) event.effect = "deny"
+    const root = steps.get(event.sessionID)?.files
+    const fine = root && (event.action === "external_directory" ? event.resources.every((path) => isAbsolute(path) && isInside(root, resolve(path)))
+      : event.action === "read" ? !event.resources.some((path) => isSecret(root, path)) : fileTools.includes(event.action))
+    if (!fine) event.effect = "deny"
   })
   await ctx.session.hook("context", (event) => {
     const step = steps.get(event.sessionID)
@@ -168,11 +186,16 @@ export async function registerSwarm(ctx: Plugin.Context) {
     if (steps.has(event.sessionID)) event.result = "Research worker"
   })
   await ctx.session.hook("retry", (event) => {
-    if (steps.has(event.sessionID)) event.decision = { retry: false }
+    // OpenCode picks the errors worth another try and how long to wait. It would go on for minutes, which would use up
+    // the step's time, so stop after three. The first retry is attempt 2.
+    if (steps.has(event.sessionID) && event.decision.retry && (event.attempt > 4 || event.decision.delay > 30_000)) event.decision = { retry: false }
   })
 
   type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
   const notice = async (sessionID: SessionID, text: string, report?: string, followup?: string) => {
+    // OpenCode gives a busy chat a model turn for every notice, even right after the user pressed stop. So all but the one
+    // that resumes the request wait until the chat is idle, without holding up the run.
+    if (followup === undefined) await ctx.session.wait({ sessionID }, { signal: shutdown.signal })
     if (shutdown.signal.aborted) return
     await ctx.session.synthetic({
       sessionID,
@@ -182,6 +205,14 @@ export async function registerSwarm(ctx: Plugin.Context) {
       delivery: "steer",
       resume: followup !== undefined,
     })
+  }
+
+  const tell = (sessionID: SessionID, text: string, report?: string) => void notice(sessionID, text, report).catch(() => {})
+  // Fixed text and numbers only, since the chat's model sees these lines too. A busy chat gets none, as they would be out
+  // of date by the time it is idle.
+  const progress = async (sessionID: SessionID, text: string, signal: AbortSignal) => {
+    const idle = await ctx.session.wait({ sessionID }, { signal: AbortSignal.any([signal, AbortSignal.timeout(300)]) }).then(() => true, () => false)
+    if (idle && !signal.aborted) tell(sessionID, text)
   }
 
   // One model session per step. Only the adviser gets tools. A failure returns an empty answer, which the Blood core
@@ -203,6 +234,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
       }, { signal: deadline })
       await ctx.session.prompt({ sessionID, text: "Run the assigned research step." }, { signal: deadline })
       await ctx.session.wait({ sessionID }, { signal: deadline })
+      // The user pressed stop on this worker. Without this the next one would start in its place.
+      if ((await ctx.session.get({ sessionID }, { signal: deadline })).outcome === "interrupted") runs.get(folder)?.stop.abort()
       const transcript = await ctx.session.context({ sessionID }, { signal: deadline })
       const last = transcript.findLast((message) => message.type === "assistant")
       const text = last?.content.filter((part) => part.type === "text").map((part) => part.text).join("") ?? ""
@@ -298,9 +331,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
   const handOff = async (sessionID: SessionID, question: string, summary: string, report: string, kind: string, gaps: string[], items: Item[]) => {
     let picks: Item[] = []
     if (items.length) {
-      await notice(sessionID, summary, report)
+      tell(sessionID, summary, report)
       const chosen = await choose(sessionID, items)
-      if (!chosen) return await notice(sessionID, "No recommendations were shared with this chat.", report)
+      if (!chosen) return tell(sessionID, "No recommendations were shared with this chat.", report)
       picks = chosen
       // Lock first, so there is no moment when the chat has web-derived text and free use of its tools.
       if (picks.length) await lock(sessionID)
@@ -325,7 +358,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
       name: "swarm",
       description: "Research a question with parallel workers. Add --quick for one search, or --deep for a slow, thorough run.",
       async execute({ sessionID, prompt }) {
-        if (running) throw new Error("A swarm is already running in this workspace.")
+        if (runs.has(folder)) throw new Error("A swarm is already running in this workspace.")
+        if (runs.values().some((run) => run.owner === sessionID)) throw new Error("This chat already has a swarm running.")
         if (!existsSync(join(import.meta.dir, "../bin/research-swarm"))) {
           throw new Error("Run bun run build in the opencode-team checkout to build the Blood research core.")
         }
@@ -337,8 +371,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
         const question = flag ? input.slice(flag.length + 2).trim() : input
         const mode = modes[flag ?? "normal"]
         if (!question || Buffer.byteLength(question) > 2_000) throw new Error("Give /swarm a question of up to 2,000 bytes.")
-        const run = { owner: sessionID, stop: new AbortController(), done: undefined as Promise<void> | undefined }
-        running = run
+        const run: Run = { owner: sessionID, stop: new AbortController() }
+        runs.set(folder, run)
         const signal = run.stop.signal
         try {
           const settings = await checkSettings()
@@ -347,11 +381,12 @@ export async function registerSwarm(ctx: Plugin.Context) {
           await mkdir(state, { recursive: true, mode: 0o700 })
           const directory = await mkdtemp(join(state, "run-"))
           const report = join(directory, "report.txt")
-          await notice(sessionID, "Research swarm started.", report)
+          tell(sessionID, "Research swarm started.", report)
           let failure = "Research swarm stopped before a report was written. Check the Blood build and OpenCode's model and search connections."
           run.done = (async () => {
+            // Under the chat, so that OpenCode lists the running workers there with their own stop buttons.
             const parent = await ctx.session.create({
-              agent: ROOT, title: "Research swarm", location, permissions,
+              parentID: sessionID, agent: ROOT, title: "Research swarm", metadata: {}, permissions,
             }, { signal })
             const { answer: planned } = await think(parent.id, "Research plan", {
               mode, model: settings.model, system: planSystem,
@@ -377,8 +412,10 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 openPage(url, signal, { check: (next, sameSite) =>
                   allowed(sessionID, "webfetch", [next], signal, { [redirectKey]: sameSite ? "same site" : "other site" }) }))
               const { text } = await blood<{ text: string }>({ op: "prompt", question, lane: lane.name, needs: lane.needs, sources })
-              return { sources, ...await think(parent.id, lane.name, { mode, model: settings.model, system: workerSystem, input: text }, deadline) }
+              return { sources, ...await think(parent.id, `Topic ${lanes.indexOf(lane) + 1} of ${lanes.length}: ${lane.name}`, { mode, model: settings.model, system: workerSystem, input: text }, deadline) }
             })
+            const topics = (count: number) => `${count} ${count === 1 ? "topic" : "topics"}`
+            await progress(sessionID, `Researching ${topics(lanes.length)}.`, signal)
             const findings: Finding[] = await search(lanes)
             // The grader reads page text but can only return checklist numbers, and the follow-up planner sees topics,
             // checklists and fixed labels, never page text. So a hostile page cannot write a query.
@@ -397,14 +434,16 @@ export async function registerSwarm(ctx: Plugin.Context) {
                 }, signal)
                 const more = await planLanes({ op: "followup", question, answer, findings, grade, limit: mode.topics, deep })
                 if (!more.lanes.length || !await allowed(sessionID, "websearch", more.lanes.map((lane) => lane.query), AbortSignal.any([signal, AbortSignal.timeout(120_000)]))) break
+                await progress(sessionID, `Searching again to fill gaps in ${topics(more.lanes.length)}.`, signal)
                 findings.push(...await search(more.lanes))
               }
             } catch {}
             const result = await blood<Report>({ op: "report", question, findings, grade, generic, cancelled: signal.aborted })
             let brief: { items: Item[]; text: string } = { items: [], text: "" }
+            if (result.citations) await progress(sessionID, "Writing recommendations.", signal)
             // Losing the recommendations must not lose the evidence, so one unusable answer is retried.
             for (let attempt = 0; attempt < 2 && result.citations && !brief.items.length && !signal.aborted; attempt++) {
-              const files = kind === "project"
+              const files = kind === "project" ? ctx.location.directory : undefined
               const { answer } = await think(parent.id, "Research advice", {
                 mode, model: settings.adviser, files, system: files ? `${adviceSystem} ${projectAdvice}` : adviceSystem,
                 input: JSON.stringify({ request: question, max_items: mode.items, unanswered_topics: result.gaps, evidence: result.evidence }),
@@ -419,18 +458,16 @@ export async function registerSwarm(ctx: Plugin.Context) {
             const sources = `${result.pages} cited sources on ${result.sites} sites`
             const limited = findings.some((finding) => rateLimited(finding.status)) ? " Web search was rate limited, so some topics could not be searched. Connecting a search provider account with /connect raises the limit." : ""
             let summary = `Research swarm ${signal.aborted ? "stopped" : "finished"}: ${answered}, ${sources}.${limited}`
-            if (signal.aborted) return await notice(sessionID, summary, report)
+            if (signal.aborted) return tell(sessionID, summary, report)
             if (result.citations && !brief.items.length) summary += " No usable recommendations could be written, so only the evidence was saved."
             const items = brief.items.map((item) => ({
               title: clean(item.title), what: clean(item.what), why: clean(item.why), check: clean(item.check), confidence: item.confidence, sites: item.sites.map(clean),
             }))
             // Not awaited: an unanswered question must not keep the workspace busy.
-            void handOff(sessionID, question, summary, report, kind, result.gaps, items).catch(() => notice(sessionID, `${summary} Its recommendations could not be shown.`, report).catch(() => {}))
-          })().catch(async () => {
-            await notice(sessionID, failure).catch(() => {})
-          }).finally(() => { running = undefined })
+            void handOff(sessionID, question, summary, report, kind, result.gaps, items).catch(() => tell(sessionID, `${summary} Its recommendations could not be shown.`, report))
+          })().catch(() => tell(sessionID, failure)).finally(() => { runs.delete(folder) })
         } catch (error) {
-          running = undefined
+          runs.delete(folder)
           throw error
         }
       },
@@ -439,15 +476,17 @@ export async function registerSwarm(ctx: Plugin.Context) {
       name: "swarm-stop",
       description: "Stop this chat's active research swarm and keep completed evidence.",
       async execute({ sessionID }) {
-        if (running?.owner !== sessionID) throw new Error("This chat has no active research swarm.")
-        running.stop.abort()
+        const run = runs.values().find((item) => item.owner === sessionID)
+        if (!run) throw new Error("This chat has no active research swarm.")
+        run.stop.abort()
       },
     })
   })
 
   return async () => {
     shutdown.abort()
-    running?.stop.abort()
-    await running?.done
+    const run = runs.get(folder)
+    run?.stop.abort()
+    await run?.done
   }
 }
