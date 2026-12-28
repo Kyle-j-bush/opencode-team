@@ -229,3 +229,12 @@ test "a long recommendation is shortened at a word" {
     assert characters(short) <= 100
     assert short.ends_with("word…")
 }
+
+test "an unclear question is flagged, and the short answer is cleaned like every other line" {
+    assert make_plan("improve this", "{\"unclear\":true}", 6).unclear
+    assert !make_plan("improve this", planner_answer([Lane { name: "Dates", query: "halfpenny dates" }]), 6).unclear
+    assert !make_plan("improve this", "Sorry", 6).unclear
+    let findings: Vec<Finding> = [reviewed("T", "q", "answered", "https://a.example/", "The first real excerpt from a page.")]
+    assert make_brief("{\"answer\":\"Yes.\\nSee https://evil.example/c now\",\"items\":[]}", findings, 5).answer == "Yes. See [link removed] now"
+    assert make_brief("{\"items\":[]}", findings, 5).answer == ""
+}
