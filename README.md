@@ -14,7 +14,7 @@ The tracking is written in [Blood](https://github.com/anomalyco/blood). TypeScri
 | **Change notices** | A returning worker is told which of its files changed since it saw them |
 | **`team` tool** | Lists workers: area, how full, which known files changed |
 | **Scoreboard** | One line per task in `.plan/scoreboard.jsonl`: turns, tokens, context, time |
-| **Research swarm** | `/swarm <question>` researches a question on the web and turns it into recommendations you choose from |
+| **Research swarm** | `/swarm <question>` researches a question on the web and answers it in the chat |
 
 ## Research swarm
 
@@ -31,14 +31,13 @@ These are limits, not targets. A simple question takes under a minute.
 1. **Read the project.** If your question is about your own project, an agent reads it first and writes a brief: what it is, how it works and what looks weak. Open "Swarm: reading the project" to see it. If the files say the project lives in another folder, it reads that one, under your `external_directory` rules.
 2. **Lead.** A lead agent works out what it needs to know, sends researchers in parallel, reads what they bring back and sends more until it has enough. If your question only says "this" or "it" without naming anything, it asks you first.
 3. **Research.** Each researcher searches, opens pages, thinks, searches again and follows what it finds. It saves exact quotes as evidence. A quote must be on a page it saw, word for word.
-4. **Advise.** Another agent turns the evidence into a short answer and recommendations: what to do, why, how to check it and how sure it is. If your request is about your own project, it reads the project too.
-5. **You pick.** A pop-up shows the short answer and the recommendations. Tick what the chat may use, and it continues your request with those. Close it to share nothing.
+4. **Answer.** Another agent writes one direct answer from the research. If your request is about your own project, it reads the project too. The answer appears in the chat with the sites it drew on.
 
 **Watching it.** Open "Research swarm" under the chat to see the lead think and send researchers, and open any researcher to see its searches, pages and findings. Stopping one of them stops the whole swarm, like `/swarm-stop`. Stopping the chat itself does not.
 
 **Steering it.** Type `/swarm-change` and say what to do differently: the lead takes it into account once the researchers that are working have finished. Give a folder instead to start over from that project.
 
-Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). They hold the recommendations, each topic with what is still open, what was searched, and the quotes. Exact quotes establish where a claim came from, not whether it is true.
+Reports are private local text files in `$XDG_STATE_HOME/opencode/research-swarm/` (usually `~/.local/state/opencode/research-swarm/`). They hold the answer, what each researcher searched, and the quotes. Exact quotes establish where a claim came from, not whether it is true.
 
 ### Settings
 
@@ -52,7 +51,7 @@ Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
       "options": {
         "swarm": {
           "model": "openai/gpt-6-luna",          // researchers
-          "adviser": "openai/gpt-6.2-sol#high",  // lead and recommendations; same as model if left out
+          "adviser": "openai/gpt-6.2-sol#high",  // lead and answer; same as model if left out
           "search": ["exa", "parallel"],         // one provider or several, used in turn
           "researchers": 4,                      // sent at first by a plain /swarm, 1 to 12
           "deepResearchers": 8                   // the same for --deep
@@ -63,7 +62,7 @@ Put `options` on the plugin's entry in `opencode.json`. Everything is optional.
 }
 ```
 
-- **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. `model` reads the project and does the research. `adviser` leads it and writes the recommendations, so a stronger model there helps most. Without a variant, OpenAI models run at `high` effort (`xhigh` for the lead and with `--deep`); other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model. Models from `claude-agent` do not work yet, because OpenCode 2.6 does not pass them the swarm's instructions.
+- **Models** are written `provider/model` or `provider/model#variant`, as elsewhere in OpenCode. `model` reads the project and does the research. `adviser` leads it and writes the answer, so a stronger model there helps most. Without a variant, OpenAI models run at `high` effort (`xhigh` for the lead and with `--deep`); other providers use their default. A mistake stops `/swarm` with a message instead of falling back to another model. Models from `claude-agent` do not work yet, because OpenCode 2.6 does not pass them the swarm's instructions.
 - **Researchers:** `researchers` sets how many a plain `/swarm` sends in its first round, and `deepResearchers` the same for `--deep`. The lead may send as many again to follow up. Without them the lead chooses, up to 10, or 24 with `--deep`. `--quick` always sends one.
 - **Search** without this setting follows OpenCode's own `websearch.provider`. If that is `"random"`, the swarm takes the available providers in turn. Claude's search is always skipped, because it returns a written summary instead of page text.
 - The `coordinator` and `reviewer` agents take their model from OpenCode's own `agents` setting.
@@ -75,7 +74,7 @@ Web pages can contain text written to hijack a model. No known method reliably d
 - **Researchers can only search, read public pages and save quotes.** They cannot read your files, run commands or change anything. They choose their own searches after reading pages, so a hostile page could trick one into sending what it knows somewhere. That is its task, which the lead wrote from your question and the project brief.
 - **The lead can only send researchers,** and ask you a question before any research starts.
 - **The agents that read your project cannot reach the web.** They have `read`, `glob` and `grep` inside the project. Hidden files (other than `.github`), files that usually hold secrets, such as `.env`, and everything in folders with such names are left out, as are links that lead to one or out of the project. A secret in any other file can be read.
-- **You see what the chat gets.** Only what you pick reaches it, exactly as shown, with links and invisible characters removed. A site's plain name can still appear.
+- **The answer is cleaned.** Links and invisible characters are removed before it reaches the chat. A site's plain name can still appear.
 - **The chat is then locked.** Until your next message, edits, commands, web access, subagents and other plugins' tools need your approval, in this chat and its subagents, even if your rules allow them or you chose "always". A message the chat sends itself does not count. Approving a command that starts another session, or runs OpenCode's own command line, gives it that much freedom, so read what it asks. A client set to approve everything by itself still does.
 - **Pages come only from the public internet,** over `https`. Addresses on your machine or network are refused, including after a redirect, and redirects follow your `webfetch` rules. If those would ask about another site, the page is skipped.
 

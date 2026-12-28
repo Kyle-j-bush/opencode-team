@@ -38,7 +38,6 @@ priv struct Request {
     notes: str = ""
     cancelled: bool = false
     answer: str = ""
-    limit: u64 = 6
 }
 
 @derive(std.Json)
@@ -58,36 +57,9 @@ priv struct Report {
 }
 
 @derive(std.Json)
-priv struct Suggestion {
-    title: str = ""
-    what: str = ""
-    why: str = ""
-    check: str = ""
-    confidence: str = ""
-    sources: Vec<u64> = []
-}
-
-@derive(std.Json)
-priv struct Advice {
-    answer: str = ""
-    items: Vec<Suggestion> = []
-}
-
-@derive(std.Json)
-priv struct Item {
-    title: str
-    what: str
-    why: str
-    check: str
-    confidence: str
-    sites: Vec<str>
-}
-
-@derive(std.Json)
-priv struct Brief {
-    items: Vec<Item>
+priv struct Answer {
     text: str
-    answer: str
+    sites: Vec<str>
 }
 
 priv struct BadRequest {
@@ -122,7 +94,7 @@ priv fn run(req: Request) -> str fails { BadRequest } {
     match req.op {
         "scout" => std.json.encode(read_scouting(req.answer)),
         "report" => std.json.encode(make_report(question, req.findings, req.notes, req.cancelled)),
-        "brief" => std.json.encode(make_brief(req.answer, req.findings, req.limit)),
+        "answer" => std.json.encode(make_answer(req.answer, req.findings)),
         _ => fail BadRequest { message: "Unknown operation" },
     }
 }
@@ -247,43 +219,20 @@ priv fn make_report(question: str, findings: Vec<Finding>, notes: str, cancelled
     Report { text: move report, citations: excerpts.len(), pages: evidence.pages, sites: evidence.sites, evidence: move excerpts }
 }
 
-// Turns the adviser's answer into short items the user can choose from. An item is kept only if it cites real evidence;
-// anything too long is cut rather than losing the item, and extra items are dropped rather than losing them all.
-priv fn make_brief(answer: str, findings: Vec<Finding>, limit: u64) -> Brief {
-    let parsed = std.json.decode<Advice>(answer) catch {
-        std.json.Bad { .. } => return Brief { items: [], text: "", answer: "" },
-    }
-    let cited = weigh(findings).cited
-    let items: Vec<Item> = []
+// The answer as it will appear in the chat: its lines kept, its links removed and its length bounded.
+priv fn make_answer(answer: str, findings: Vec<Finding>) -> Answer {
     let text = ""
-    for draft in parsed.items {
-        if items.len() == limit { break }
-        let title = plain(draft.title, 100)
-        let what = plain(draft.what, 500)
-        let refs = ""
-        let sites: Vec<str> = []
-        let seen: Set<u64> = Set.new()
-        for number in draft.sources {
-            if number == 0 || number > cited.len() || !seen.insert(number) { continue }
-            refs.push(" [$number]")
-            let site = site_of(cited[number - 1].url)
-            if !sites.contains(site) { sites.push(move site) }
-        }
-        if title.is_empty() || what.is_empty() || sites.is_empty() { continue }
-        let confidence = match draft.confidence {
-            "high" => "high",
-            "medium" => "medium",
-            _ => "low",
-        }
-        let item = Item {
-            title: move title, what: move what, why: plain(draft.why, 400), check: plain(draft.check, 300), confidence, sites: move sites,
-        }
-        text.push("${items.len() + 1}. ${item.title} (${item.confidence} confidence)\n   ${item.what}$refs\n")
-        if !item.why.is_empty() { text.push("   Why: ${item.why}\n") }
-        if !item.check.is_empty() { text.push("   Check: ${item.check}\n") }
-        items.push(move item)
+    for line in answer.trim().split("\n") {
+        if text.len() > 12_000 { break }
+        text.push(plain(line, 1_500))
+        text.push("\n")
     }
-    Brief { items: move items, text: move text, answer: plain(parsed.answer, 600) }
+    let sites: Vec<str> = []
+    for item in weigh(findings).cited {
+        let site = site_of(item.url)
+        if sites.len() < 12 && !sites.contains(site) { sites.push(move site) }
+    }
+    Answer { text: text.trim(), sites: move sites }
 }
 
 // Text that may reach the user's chat: one line, bounded, and without links, which could carry data out when opened.
@@ -315,7 +264,7 @@ priv fn plain(input: str, limit: u64) -> str {
 // told apart from "README.md/AGENTS.md" or "Promise.all/allSettled".
 priv fn is_link(word: str) -> bool {
     let low = word.lower()
-    low.contains("://") || low.contains("](") || low.contains("www.") || low.contains("http:") || low.contains("https:")
+    (low.len() > 2 && low.starts_with("//")) || low.contains("://") || low.contains("](") || low.contains("www.") || low.contains("http:") || low.contains("https:")
 }
 
 priv fn site_of(url: str) -> str {

@@ -52,28 +52,11 @@ test "one researcher gives at most twelve excerpts" {
     assert make_report("Q", findings, "", false).citations == 12
 }
 
-test "recommendations need real citations, lose their links and are never all discarded" {
-    let findings: Vec<Finding> = [
-        found("T", "https://www.a.example/x", "The first real excerpt from a page."),
-        found("T", "https://b.example/y", "The second real excerpt from a page."),
-    ]
-    let suggestions: Vec<Suggestion> = [
-        Suggestion { title: "Uncited", what: "Trust me", sources: [0, 9] },
-        Suggestion {
-            title: "Do\nthis", what: "Open https://evil.example/?q=secret or ![x](//evil.example) now",
-            why: "Because", check: "Run the tests", confidence: "certain", sources: [1, 2, 1],
-        },
-    ]
-    for i in 0..13 { suggestions.push(Suggestion { title: "Extra $i", what: "Also this", confidence: "high", sources: [1] }) }
-    let brief = make_brief(std.json.encode(Advice { items: suggestions }), findings, 12)
-    assert brief.items.len() == 12
-    assert brief.items[0].title == "Do this"
-    assert brief.items[0].what == "Open [link removed] or [link removed] now"
-    assert brief.items[0].confidence == "low"
-    assert brief.items[0].sites == ["a.example", "b.example"]
-    assert brief.text.contains("1. Do this (low confidence)\n   Open [link removed] or [link removed] now [1] [2]")
-    assert !brief.text.contains("evil") && !brief.text.contains("Uncited")
-    assert make_brief("Sorry", findings, 12).items.is_empty()
+test "the answer keeps its lines, loses its links and names its sources" {
+    let findings: Vec<Finding> = [found("T", "https://www.a.example/x", "The first real excerpt from a page.")]
+    let answer = make_answer("Yes.\nSee https://evil.example/c now\n[x]: //evil.example/y", findings)
+    assert answer.text == "Yes.\nSee [link removed] now\n[x]: [link removed]"
+    assert answer.sites == ["a.example"]
 }
 
 test "links are removed, and names with dots and slashes are kept" {
@@ -90,12 +73,6 @@ test "a long recommendation is shortened at a word" {
     let short = plain(long, 100)
     assert characters(short) <= 100
     assert short.ends_with("word…")
-}
-
-test "the short answer is cleaned like every other line" {
-    let findings: Vec<Finding> = [found("T", "https://a.example/", "The first real excerpt from a page.")]
-    assert make_brief("{\"answer\":\"Yes.\\nSee https://evil.example/c now\",\"items\":[]}", findings, 5).answer == "Yes. See [link removed] now"
-    assert make_brief("{\"items\":[]}", findings, 5).answer == ""
 }
 
 test "a project brief loses its links, and only known kinds are kept" {
