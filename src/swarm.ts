@@ -228,7 +228,14 @@ export async function registerSwarm(ctx: Plugin.Context) {
       if (!step.model.variant) event.options.reasoningEffort = step.agent === LEAD ? "xhigh" : step.mode.effort
     }
     // Project instructions must not reach the model. It keeps what it has done, and what the user said to steer it.
-    event.system = [{ type: "text", text: step.system }]
+    const system = { type: "text" as const, text: step.system }
+    event.system = [system]
+    if (step.model.providerID === CLAUDE) {
+      // Claude's provider takes these from its options. It may fill them in after this hook, from every part but the first.
+      event.system = [system, system]
+      event.options.claudeCodeAgent = ""
+      event.options.claudeCodeInstructions = step.system
+    }
     const start = { role: "user" as const, content: [{ type: "text" as const, text: step.input }] }
     event.messages = [start, ...event.messages.slice(event.messages.findIndex((message) => message.role === "user") + 1)]
     const own = [...step.files ? fileTools : [], ...Object.keys(step.tools ?? {})]
@@ -401,7 +408,7 @@ export async function registerSwarm(ctx: Plugin.Context) {
     // A broken setting is one reason to open this, so it must not stop the form.
     const current = await configured().catch(() => undefined)
     const name = ({ providerID, id, variant }: Model) => `${providerID}/${id}${variant ? `#${variant}` : ""}`
-    const models = (await ctx.model.list()).data.filter((model) => model.providerID !== CLAUDE).map((model) => `${model.providerID}/${model.id}`).sort()
+    const models = (await ctx.model.list()).data.map((model) => `${model.providerID}/${model.id}`).sort()
     const searches = (await ctx.websearch.providers()).data.map((provider) => provider.id as string)
     const choice = (value: string, label = value) => ({ value, label })
     // opencode.json may name several searches, which are offered as one choice so that saving keeps them all.

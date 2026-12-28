@@ -1,16 +1,13 @@
 export type Model = { providerID: string; id: string; variant?: string }
 export type Settings = { model: Model; adviser: Model; search?: string[]; researchers?: number; deepResearchers?: number }
 
-/** OpenCode's Claude provider. Its search writes a summary where page text belongs, and its models cannot be used here. */
+/** OpenCode's Claude provider. Its search writes a summary where page text belongs, and its models get instructions their own way. */
 export const CLAUDE = "claude-agent"
 const DEFAULT_MODEL = "openai/gpt-6-luna"
 
 function parseModel(name: string, value: unknown): Model {
   const match = typeof value === "string" ? value.match(/^([^/\s]+)\/([^#\s]+)(?:#([^#\s]+))?$/) : undefined
   if (!match) throw new Error(`opencode-team: swarm.${name} must look like "openai/gpt-6-luna" or "openai/gpt-6-luna#high".`)
-  // Claude Code adds the account's email, the folder and git details to every agent, and no plugin can stop it. A web
-  // page could talk a researcher, or the lead that writes their tasks, into sending those out.
-  if (match[1] === CLAUDE) throw new Error(`opencode-team: swarm.${name} cannot use ${CLAUDE} models, because Claude Code tells them your email and folder, which a web page could get them to leak.`)
   return { providerID: match[1]!, id: match[2]!, ...match[3] ? { variant: match[3] } : {} }
 }
 
