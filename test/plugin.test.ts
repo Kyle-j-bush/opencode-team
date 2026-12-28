@@ -30,7 +30,7 @@ test("tracks a worker from delegation to a change notice", async () => {
           await hook(event)
         }
       },
-      transform: async (change: any) => change({ add: (tool: unknown) => (team = tool) }),
+      transform: async (change: any) => change({ add: (tool: any) => { if (tool.name === "team") team = tool } }),
     },
     session: {
       get: async ({ sessionID }: { sessionID: string }) => sessions[sessionID],

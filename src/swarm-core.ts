@@ -1,14 +1,10 @@
-import { homedir } from "node:os"
-import { join } from "node:path"
-
-export type Lane = { name: string; query: string; needs: string[] }
 export type Source = { url: string; title: string; text: string }
+/** What one researcher searched for, saw and saved. `source` is an index into `sources`. */
 export type Finding = {
   lane: string
-  query: string
-  needs: string[]
+  searches: string[]
   sources: Source[]
-  answer: string
+  quotes: { source: number; quote: string }[]
   status: string
 }
 
@@ -49,33 +45,55 @@ export function cleanJson(answer: string): string {
 
 const tracking = /^(?:utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|yclid|ttclid|twclid|igshid|srsltid|mc_[ce]id|_hs(?:enc|mi))$/i
 
-// Package names tell the planner what "my project" is built with. Names that visibly belong to the project, a local
-// source or a private registry are left out; a private package on the public registry cannot be recognized.
-export async function dependencies(directory: string): Promise<string[]> {
-  const manifest = await Bun.file(join(directory, "package.json")).json().catch(() => undefined)
-  const scope = String(manifest?.name ?? "").match(/^@[^/]+\//)?.[0]
-  const npmrc = await Promise.all([directory, homedir()].map((path) => Bun.file(join(path, ".npmrc")).text().catch(() => "")))
-  const privateScopes = [...npmrc.join("\n").matchAll(/^\s*(@[^:\s]+):registry\s*=\s*(\S+)/gm)]
-    .filter((match) => !match[2]!.includes("//registry.npmjs.org")).map((match) => `${match[1]}/`)
-  if (scope) privateScopes.push(scope)
-  return Object.entries({ ...manifest?.dependencies, ...manifest?.devDependencies })
-    .filter(([name, version]) => /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name) && name.length <= 100
-      // A colon or slash marks a workspace, file, Git or other non-registry package.
-      && typeof version === "string" && !/[:/]/.test(version) && !privateScopes.some((prefix) => name.startsWith(prefix)))
-    .map(([name]) => name)
-    .slice(0, 60)
+/** The one form of a page's address, so that a quote finds the page it came from. */
+export function sourceKey(address: string): string | undefined {
+  const url = URL.parse(address)
+  if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) return
+  url.hash = ""
+  for (const name of [...url.searchParams.keys()]) if (tracking.test(name)) url.searchParams.delete(name)
+  return url.href.length > 2_000 ? undefined : url.href
 }
+
+// What a model may change when it copies: layout, markup marks and the shape of punctuation. Never a word.
+function loose(text: string) {
+  let out = ""
+  const at: number[] = []
+  for (let i = 0; i < text.length; i++) {
+    let char = text[i]!
+    if (char === "*" || char === "`") continue
+    // A list marker at the start of a line.
+    if ((char === "-" || char === "•") && /(?:^|\n)[^\S\n]*$/.test(text.slice(Math.max(0, i - 20), i)) && /\s/.test(text[i + 1] ?? "")) continue
+    if (/\s/.test(char)) char = " "
+    else if ("‘’".includes(char)) char = "'"
+    else if ("“”".includes(char)) char = '"'
+    else if ("–—".includes(char)) char = "-"
+    if (char === " " && (!out || out.endsWith(" "))) continue
+    out += char
+    at.push(i)
+  }
+  return { out, at }
+}
+
+/** The passage of `text` that a quote was copied from, in the text's own characters. */
+export function findQuote(text: string, quote: string): string | undefined {
+  const wanted = loose(quote).out.trim()
+  if (!wanted) return
+  const { out, at } = loose(text)
+  const start = out.indexOf(wanted)
+  if (start < 0) return
+  const found = text.slice(at[start], at[start + wanted.length - 1]! + 1)
+  // "⋯" joins separate passages, so a quote across it never appeared on the page.
+  return found.includes("⋯") ? undefined : found
+}
+
 export function sourcesFrom(hits: readonly { url: string; title?: string; content?: string }[]): Source[] {
   const sources = new Map<string, Source>()
   for (const hit of hits) {
-    const url = URL.parse(hit.url)
-    if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) continue
-    url.hash = ""
-    for (const name of [...url.searchParams.keys()]) if (tracking.test(name)) url.searchParams.delete(name)
-    if (url.href.length > 2_000 || sources.has(url.href)) continue
+    const url = sourceKey(hit.url)
+    if (!url || sources.has(url)) continue
     const text = clean(hit.content ?? "").trim().slice(0, 1_600)
     if (text.length < 24) continue
-    sources.set(url.href, { url: url.href, title: clean(hit.title ?? url.hostname).replace(/\n/g, " ").slice(0, 180), text })
+    sources.set(url, { url, title: clean(hit.title ?? new URL(url).hostname).replace(/\n/g, " ").slice(0, 180), text })
     if (sources.size === 6) break
   }
   return [...sources.values()]
@@ -87,32 +105,4 @@ export function httpStatus(error: unknown): number | undefined {
     const status = Number(item.status ?? item.response?.status ?? String(item.message ?? "").match(/\b(?:HTTP|status(?: code)?[=:]?)\s+(\d{3})\b/i)?.[1])
     if (Number.isInteger(status) && status >= 400 && status <= 599) return status
   }
-}
-
-/** Runs six lanes at a time. A free place is filled at once, so one slow lane does not hold up the rest. */
-export async function collect(
-  lanes: Lane[],
-  signal: AbortSignal,
-  laneTimeout: number,
-  runLane: (lane: Lane, signal: AbortSignal) => Promise<Omit<Finding, "lane" | "query" | "needs">>,
-): Promise<Finding[]> {
-  const findings: Finding[] = []
-  let next = 0
-  const work = async () => {
-    for (let i = next++; i < lanes.length; i = next++) {
-      const { name: lane, query, needs } = lanes[i]!
-      const base = { lane, query, needs }
-      const empty: Finding = { ...base, sources: [], answer: "", status: "cancelled" }
-      if (signal.aborted) {
-        findings[i] = empty
-        continue
-      }
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(laneTimeout)])
-      findings[i] = await runLane(lanes[i]!, deadline).then((result) => ({ ...base, ...result }), () => (
-        { ...empty, status: signal.aborted ? "cancelled" : deadline.aborted ? "worker timed out" : "worker failed to start or finish" }
-      ))
-    }
-  }
-  await Promise.all(Array.from({ length: 6 }, work))
-  return findings
 }

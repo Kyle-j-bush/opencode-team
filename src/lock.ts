@@ -1,7 +1,9 @@
 import type { Plugin } from "@opencode/plugin"
 
 // Actions that only look at local files or talk to the user.
-const harmless = new Set(["read", "glob", "grep", "list", "todowrite", "question", "skill", "execute", "team", "external_directory"])
+// The swarm's tools only work in its own researchers, which ask before they search or fetch.
+const harmless = new Set(["read", "glob", "grep", "list", "todowrite", "question", "skill", "execute", "team", "external_directory",
+  "swarm", "swarm_search", "swarm_read", "swarm_quote", "swarm_research", "swarm_ask"])
 // Tools that always ask for permission themselves. `shell` is not one: it runs a plain `cd` without asking, even with a
 // redirect that empties a file.
 const asks = new Set([...harmless, "edit", "write", "patch", "webfetch", "websearch", "subagent"])
@@ -12,7 +14,7 @@ const PREFIX = "swarm-lock/"
  * the network needs the user's approval, whatever the chat's own rules allow. The user's next message lifts it.
  * Denials still win. A client that approves every request by itself also approves these.
  */
-export async function approvalLock(ctx: Pick<Plugin.Context, "storage" | "permission" | "tool" | "session">) {
+export async function approvalLock(ctx: Pick<Plugin.Context, "storage" | "permission" | "tool" | "session">, ownKey?: string) {
   type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
   const parents = new Map<string, string | undefined>()
   // Read from storage every time: each location runs its own copy of this plugin, and a chat can move between them.
@@ -35,6 +37,8 @@ export async function approvalLock(ctx: Pick<Plugin.Context, "storage" | "permis
   // call. Code Mode can also run OpenCode commands without a tool call, so those are always asked about.
   const approved = new Map<string, { sessionID: string; action: string; text: string }>()
   await ctx.permission.hook("evaluate", async (event) => {
+    // What the user's own /swarm asks for, which the chat's model has no part in.
+    if (ownKey && event.metadata?.[ownKey]) return
     if (event.effect !== "allow" || harmless.has(event.action) || !await isLocked(event.sessionID)) return
     const seen = event.metadata?.swarmLock !== true && !event.resources.some((resource) => resource.startsWith("opencode api "))
       && [...approved.values()].some((call) => call.sessionID === event.sessionID && call.action === event.action

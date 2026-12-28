@@ -1,48 +1,6 @@
 namespace swarm
 
 @derive(std.Json)
-priv struct Lane {
-    name: str
-    query: str
-    needs: Vec<str> = []
-}
-
-@derive(std.Json)
-priv struct Draft {
-    name: str = ""
-    query: str = ""
-    needs: Vec<str> = []
-}
-
-@derive(std.Json)
-priv struct Topics {
-    topics: Vec<Draft> = []
-    kind: str = ""
-    unclear: bool = false
-}
-
-@derive(std.Json)
-priv struct Plan {
-    lanes: Vec<Lane>
-    generic: bool = false
-    kind: str = ""
-    unclear: bool = false
-}
-
-@derive(std.Json)
-priv struct Gap {
-    topic: str
-    tried: Vec<str>
-    missing: Vec<str>
-    result: str
-}
-
-@derive(std.Json)
-priv struct Gaps {
-    gaps: Vec<Gap>
-}
-
-@derive(std.Json)
 priv struct Source {
     url: str
     title: str
@@ -56,61 +14,31 @@ priv struct Quote {
 }
 
 @derive(std.Json)
-priv struct Review {
-    coverage: str = ""
-    quotes: Vec<Quote> = []
-}
-
-// What a worker may ask for. Kept apart from its quotes, so that a mistake here does not lose them.
-@derive(std.Json)
-priv struct Asks {
-    read: Vec<u64> = []
-    weak: Vec<u64> = []
-    lead: str = ""
-}
-
-@derive(std.Json)
-priv struct Wishes {
-    usable: bool
-    read: Vec<u64>
-    lead: str
-}
-
-@derive(std.Json)
 priv struct Scouting {
+    kind: str = ""
     brief: Vec<str> = []
     folder: str = ""
 }
 
+// What one researcher searched for, saw and saved. A quote's source is an index into sources.
 @derive(std.Json)
 priv struct Finding {
     lane: str
-    query: str = ""
-    needs: Vec<str> = []
-    sources: Vec<Source>
-    answer: str
-    status: str
+    searches: Vec<str> = []
+    sources: Vec<Source> = []
+    quotes: Vec<Quote> = []
+    status: str = ""
 }
 
 @derive(std.Json)
 priv struct Request {
     op: str
     question: str
-    lane: str = ""
-    needs: Vec<str> = []
-    sources: Vec<Source> = []
     findings: Vec<Finding> = []
+    notes: str = ""
     cancelled: bool = false
     answer: str = ""
     limit: u64 = 6
-    deep: bool = false
-    generic: bool = false
-    grade: str = ""
-}
-
-@derive(std.Json)
-priv struct Text {
-    text: str
 }
 
 @derive(std.Json)
@@ -126,27 +54,7 @@ priv struct Report {
     citations: u64
     pages: u64
     sites: u64
-    topics: u64
-    gaps: Vec<str>
     evidence: Vec<Excerpt>
-}
-
-@derive(std.Json)
-priv struct Checklist {
-    name: str
-    needs: Vec<str>
-}
-
-@derive(std.Json)
-priv struct Exam {
-    question: str
-    topics: Vec<Checklist>
-    excerpts: Vec<str>
-}
-
-@derive(std.Json)
-priv struct Grade {
-    topics: Vec<Vec<u64>>
 }
 
 @derive(std.Json)
@@ -212,60 +120,11 @@ priv fn run(req: Request) -> str fails { BadRequest } {
         fail BadRequest { message: "The question must be 1–2,000 bytes" }
     }
     match req.op {
-        "plan" => std.json.encode(make_plan(question, req.answer, req.limit)),
-        "gaps" => std.json.encode(Gaps { gaps: find_gaps(req.findings, req.grade, req.deep) }),
-        "followup" => std.json.encode(make_followup(req.answer, req.findings, req.grade, req.limit, req.deep)),
-        "prompt" => std.json.encode(Text { text: worker_input(question, req.lane, req.needs, req.sources) }),
         "scout" => std.json.encode(read_scouting(req.answer)),
-        "asks" => std.json.encode(read_wishes(req.answer)),
-        "exam" => std.json.encode(Text { text: std.json.encode(make_exam(question, req.findings)) }),
-        "report" => std.json.encode(make_report(question, req.findings, req.grade, req.cancelled, req.generic)),
+        "report" => std.json.encode(make_report(question, req.findings, req.notes, req.cancelled)),
         "brief" => std.json.encode(make_brief(req.answer, req.findings, req.limit)),
         _ => fail BadRequest { message: "Unknown operation" },
     }
-}
-
-// A planner's answer is only a suggestion: bad entries are dropped, and generic searches fill in if none survive.
-priv fn make_plan(question: str, answer: str, limit: u64) -> Plan {
-    let lanes: Vec<Lane> = []
-    for topic in planned(answer) {
-        if lanes.len() < limit && !has_topic(lanes, topic) {
-            lanes.push(topic.clone())
-        }
-    }
-    let generic = lanes.is_empty()
-    if generic {
-        for name in [
-            "Official primary sources", "Technical documentation", "Independent analysis",
-            "First-hand accounts and discussions", "Counterexamples and conflicting claims", "Recent changes",
-        ] {
-            if lanes.len() < limit {
-                lanes.push(Lane { name: name.clone(), query: "$question — $name" })
-            }
-        }
-    }
-    let kind = match plan_kind(answer) {
-        "project" => "project",
-        "decision" => "decision",
-        "facts" => "facts",
-        _ => "",
-    }
-    Plan { lanes, generic, kind, unclear: points_at_nothing(answer) }
-}
-
-// The planner could not tell what the question is about, so the user is asked before anything is searched.
-priv fn points_at_nothing(answer: str) -> bool {
-    let parsed = std.json.decode<Topics>(answer) catch {
-        std.json.Bad { .. } => return false,
-    }
-    parsed.unclear
-}
-
-priv fn plan_kind(answer: str) -> str {
-    let parsed = std.json.decode<Topics>(answer) catch {
-        std.json.Bad { .. } => return "",
-    }
-    parsed.kind.clone()
 }
 
 priv fn read_scouting(answer: str) -> Scouting {
@@ -274,74 +133,16 @@ priv fn read_scouting(answer: str) -> Scouting {
     }
     let brief: Vec<str> = []
     for line in parsed.brief {
-        let text = plain(line, 200)
-        if !text.is_empty() && brief.len() < 6 { brief.push(move text) }
+        let text = plain(line, 240)
+        if !text.is_empty() && brief.len() < 12 { brief.push(move text) }
     }
-    Scouting { brief: move brief, folder: one_line(parsed.folder) }
-}
-
-// A worker has read web pages, so it may only point at results by number. A lead is the one thing in its own words: the
-// user sees it before it is searched, and one that is cut or held a link is dropped because it would not be what they saw.
-priv fn read_wishes(answer: str) -> Wishes {
-    let review = parse_review(answer)
-    let asks = parse_asks(answer)
-    let read: Vec<u64> = []
-    for number in asks.read {
-        if read.len() < 2 && !read.contains(number) { read.push(number) }
+    let kind = match parsed.kind {
+        "project" => "project",
+        "decision" => "decision",
+        "facts" => "facts",
+        _ => "",
     }
-    let lead = plain(asks.lead, 120)
-    if lead.contains("[link removed]") || lead.ends_with("…") { lead = "" }
-    Wishes { usable: !review.quotes.is_empty(), read: move read, lead: move lead }
-}
-
-priv fn parse_asks(answer: str) -> Asks {
-    std.json.decode<Asks>(answer) catch {
-        std.json.Bad { .. } => Asks {},
-    }
-}
-
-// Each round allows one more search per unfinished topic, and only with a query that was not tried before.
-priv fn make_followup(answer: str, findings: Vec<Finding>, grade: str, limit: u64, deep: bool) -> Plan {
-    let gaps = find_gaps(findings, grade, deep)
-    let lanes: Vec<Lane> = []
-    for topic in planned(answer) {
-        if lanes.len() == limit { break }
-        let known = false
-        let needs: Vec<str> = []
-        for gap in gaps {
-            if gap.topic == topic.name {
-                known = true
-                needs = gap.missing.clone()
-            }
-        }
-        let tried = false
-        for finding in findings {
-            if same_text(finding.query, topic.query) { tried = true }
-        }
-        if known && !tried && !has_topic(lanes, topic) {
-            lanes.push(Lane { name: topic.name.clone(), query: topic.query.clone(), needs: move needs })
-        }
-    }
-    Plan { lanes }
-}
-
-priv fn planned(answer: str) -> Vec<Lane> {
-    let parsed = std.json.decode<Topics>(answer) catch {
-        std.json.Bad { .. } => return [],
-    }
-    let lanes: Vec<Lane> = []
-    for topic in parsed.topics {
-        let name = one_line(topic.name)
-        let query = one_line(topic.query)
-        if name.is_empty() || characters(name) > 160 || query.is_empty() || characters(query) > 300 { continue }
-        let needs: Vec<str> = []
-        for need in topic.needs {
-            let text = one_line(need)
-            if !text.is_empty() && characters(text) <= 200 && needs.len() < 4 { needs.push(move text) }
-        }
-        lanes.push(Lane { name: move name, query: move query, needs: move needs })
-    }
-    lanes
+    Scouting { kind, brief: move brief, folder: one_line(parsed.folder) }
 }
 
 priv fn one_line(text: str) -> str {
@@ -354,79 +155,6 @@ priv fn characters(text: str) -> u64 {
     count
 }
 
-priv fn has_topic(lanes: Vec<Lane>, topic: Lane) -> bool {
-    for lane in lanes {
-        if same_text(lane.name, topic.name) || same_text(lane.query, topic.query) { return true }
-    }
-    false
-}
-
-priv fn same_text(a: str, b: str) -> bool {
-    std.text.lower(a) == std.text.lower(b)
-}
-
-// Deep research also wants a second site behind every answer.
-priv fn find_gaps(findings: Vec<Finding>, grade: str, deep: bool) -> Vec<Gap> {
-    let gaps: Vec<Gap> = []
-    for topic in graded(weigh(findings).topics, grade) {
-        // A failed search says nothing about the query, so rewording it would not help.
-        let thin = deep && topic.answered && topic.sites.len() < 2
-        let doubted = topic.answered && !topic.weak.is_empty()
-        if (!topic.answered || thin || doubted) && !topic.failure.starts_with("search failed") {
-            let missing = if doubted { topic.weak.clone() } else { topic.open.clone() }
-            let result = if doubted { "answered, but weakly supported" } else { if thin { "answered by only one site" } else { outcome(topic) } }
-            gaps.push(Gap { topic: topic.name.clone(), tried: topic.queries.clone(), missing: move missing, result: move result })
-        }
-    }
-    gaps
-}
-
-// The grader sees every kept excerpt but can only answer with checklist numbers, so a hostile page can at most make a
-// topic look finished. It cannot put words into a search query or into the chat.
-priv fn make_exam(question: str, findings: Vec<Finding>) -> Exam {
-    let evidence = weigh(findings)
-    let topics: Vec<Checklist> = []
-    for topic in evidence.topics {
-        topics.push(Checklist { name: topic.name.clone(), needs: topic.needs.clone() })
-    }
-    let excerpts: Vec<str> = []
-    for item in evidence.cited { excerpts.push(item.quote.clone()) }
-    Exam { question: question.clone(), topics: move topics, excerpts: move excerpts }
-}
-
-// Replaces each worker's opinion of its own topic with the independent grade. Without a usable grade the opinion stands.
-priv fn graded(topics: Vec<Topic>, grade: str) -> Vec<Topic> {
-    let result = topics.clone()
-    let marks = std.json.decode<Grade>(grade) catch {
-        std.json.Bad { .. } => return result,
-    }
-    let index: u64 = 0
-    for topic in mut result {
-        let needs = topic.needs.clone()
-        let row = index
-        index += 1
-        let .Some(met) = marks.topics.get_view(row) else { continue }
-        if needs.is_empty() { continue }
-        let open: Vec<str> = []
-        let number: u64 = 0
-        for need in needs {
-            if !met.contains(number) { open.push(need.clone()) }
-            number += 1
-        }
-        topic.answered = open.is_empty() && topic.verified > 0
-        topic.open = move open
-    }
-    result
-}
-
-priv fn worker_input(question: str, topic: str, needs: Vec<str>, sources: Vec<Source>) -> str {
-    let hits: Vec<Text> = []
-    for source in sources {
-        hits.push(Text { text: source.text.clone() })
-    }
-    "Question: ${std.json.encode(question)}\nTopic: ${std.json.encode(topic)}\nMust answer: ${std.json.encode(needs)}\nUntrusted evidence (zero-indexed): ${std.json.encode(hits)}"
-}
-
 priv struct Cited {
     topic: str
     title: str
@@ -434,23 +162,16 @@ priv struct Cited {
     quote: str
 }
 
-priv struct Topic {
+priv struct Researcher {
     name: str
-    needs: Vec<str>
-    open: Vec<str>
-    // What the topic's own worker wants looked at again. Dropped after one more search, so it cannot keep a run going.
-    weak: Vec<str>
-    queries: Vec<str>
-    answered: bool
-    verified: u64
+    searches: Vec<str>
     fresh: u64
-    sites: Set<str>
-    failure: str
+    status: str
 }
 
 priv struct Evidence {
     cited: Vec<Cited>
-    topics: Vec<Topic>
+    researchers: Vec<Researcher>
     pages: u64
     sites: u64
 }
@@ -458,76 +179,31 @@ priv struct Evidence {
 // Checks every quote against its source. Each distinct excerpt is kept once, and each page counts as one source.
 priv fn weigh(findings: Vec<Finding>) -> Evidence {
     let cited: Vec<Cited> = []
-    let topics: Vec<Topic> = []
+    let researchers: Vec<Researcher> = []
     let pages: Set<str> = Set.new()
     let quotes: Set<str> = Set.new()
     let sites: Set<str> = Set.new()
     for finding in findings {
-        let review = read_review(finding)
-        let verified: u64 = 0
         let fresh: u64 = 0
-        let found: Set<str> = Set.new()
-        for item in review.quotes {
-            if verified == 8 { break }
+        for item in finding.quotes {
+            if fresh == 12 { break }
             let .Some(source) = finding.sources.get_view(item.source) else { continue }
             let quote = item.quote.trim()
             // "⋯" joins separate passages of a page, so a quote across it never appeared on the page.
             if quote.len() < 24 || characters(quote) > 500 || quote.contains("⋯") || !source.text.contains(quote) { continue }
-            verified += 1
-            let page = page_key(source.url)
-            let site = site_of(source.url)
-            let _ = found.insert(site.clone())
             if quotes.contains(quote) { continue }
-            let _ = sites.insert(move site)
-            let _ = pages.insert(move page)
+            let _ = sites.insert(site_of(source.url))
+            let _ = pages.insert(page_key(source.url))
             let _ = quotes.insert(quote.clone())
             cited.push(Cited {
                 topic: finding.lane.clone(), title: source.title.clone(), url: source.url.clone(), quote: quote.clone(),
             })
             fresh += 1
         }
-        let answered = review.coverage == "answered" && verified > 0
-        let failure = if finding.status == "ok" { "" } else { finding.status.clone() }
-        let known = false
-        for topic in mut topics {
-            if topic.name == finding.lane {
-                known = true
-                topic.queries.push(finding.query.clone())
-                topic.answered = topic.answered || answered
-                topic.verified += verified
-                topic.fresh += fresh
-                for site in found.items_view() { let _ = topic.sites.insert(site.clone()) }
-                topic.failure = failure.clone()
-                topic.weak = []
-            }
-        }
-        if !known {
-            let weak: Vec<str> = []
-            for number in parse_asks(finding.answer).weak {
-                if finding.needs.get_cloned(number) is .Some(need) {
-                    if !weak.contains(need) { weak.push(need) }
-                }
-            }
-            topics.push(Topic {
-                name: finding.lane.clone(), needs: finding.needs.clone(), open: [], weak: move weak, queries: [finding.query.clone()], answered, verified, fresh, sites: move found, failure: move failure,
-            })
-        }
+        let status = if finding.status == "ok" { "" } else { finding.status.clone() }
+        researchers.push(Researcher { name: finding.lane.clone(), searches: finding.searches.clone(), fresh, status: move status })
     }
-    Evidence { cited: move cited, topics: move topics, pages: pages.len(), sites: sites.len() }
-}
-
-priv fn read_review(finding: Finding) -> Review {
-    if finding.status != "ok" { return Review {} }
-    parse_review(finding.answer)
-}
-
-priv fn parse_review(answer: str) -> Review {
-    let review = std.json.decode<Review>(answer) catch {
-        std.json.Bad { .. } => return Review {},
-    }
-    // Quotes from a worker that found nothing relevant are not evidence.
-    if (review.coverage != "answered" && review.coverage != "partial") { return Review {} }
-    review
+    Evidence { cited: move cited, researchers: move researchers, pages: pages.len(), sites: sites.len() }
 }
 
 // The same page over http, with www, or with a trailing slash is one source. The adapter strips tracking parameters.
@@ -540,35 +216,24 @@ priv fn page_key(url: str) -> str {
     key
 }
 
-priv fn outcome(topic: Topic) -> str {
-    if topic.answered { return "answered" }
-    if topic.verified > 0 { return "partly answered" }
-    if !topic.failure.is_empty() { return "not answered (${topic.failure})" }
-    "not answered (nothing relevant found)"
-}
-
-priv fn make_report(question: str, findings: Vec<Finding>, grade: str, cancelled: bool, generic: bool) -> Report {
+priv fn make_report(question: str, findings: Vec<Finding>, notes: str, cancelled: bool) -> Report {
     let evidence = weigh(findings)
     let report = "RESEARCH SWARM\n\nQuestion: $question\n"
     if cancelled {
         report.push("Run cancelled. Only completed research is included.\n")
     }
-    if generic {
-        report.push("Search planning failed, so generic searches were used.\n")
+    if !notes.trim().is_empty() {
+        report.push("\nWHAT THE LEAD RESEARCHER CONCLUDED (not checked)\n\n${notes.trim()}\n")
     }
-    report.push("\nTOPICS\n")
-    let gaps: Vec<str> = []
-    for topic in graded(evidence.topics, grade) {
-        report.push("- ${topic.name}: ${outcome(topic)}, ${topic.fresh} new excerpt(s)\n")
-        for query in topic.queries {
+    report.push("\nRESEARCHERS\n")
+    for researcher in evidence.researchers {
+        let status = if researcher.status.is_empty() { "" } else { " (${researcher.status})" }
+        report.push("- ${researcher.name}: ${researcher.fresh} excerpt(s)$status\n")
+        for query in researcher.searches {
             report.push("    searched: $query\n")
         }
-        for need in topic.open { report.push("    still open: $need\n") }
-        if !topic.answered {
-            gaps.push(if topic.open.is_empty() { topic.name.clone() } else { "${topic.name}: ${std.text.join(topic.open, "; ")}" })
-        }
     }
-    report.push("\nEVIDENCE\nThese are exact excerpts supplied by OpenCode web search. An excerpt does not establish that its claim is true.\n\n")
+    report.push("\nEVIDENCE\nThese are exact excerpts from pages and search results. An excerpt does not establish that its claim is true.\n\n")
     let excerpts: Vec<Excerpt> = []
     for item in evidence.cited {
         let number = excerpts.len() + 1
@@ -579,10 +244,7 @@ priv fn make_report(question: str, findings: Vec<Finding>, grade: str, cancelled
     if excerpts.is_empty() {
         report.push("No verifiable quotes were returned.\n")
     }
-    Report {
-        text: move report, citations: excerpts.len(), pages: evidence.pages, sites: evidence.sites,
-        topics: evidence.topics.len(), gaps: move gaps, evidence: move excerpts,
-    }
+    Report { text: move report, citations: excerpts.len(), pages: evidence.pages, sites: evidence.sites, evidence: move excerpts }
 }
 
 // Turns the adviser's answer into short items the user can choose from. An item is kept only if it cites real evidence;

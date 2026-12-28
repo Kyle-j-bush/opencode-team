@@ -1,6 +1,6 @@
 import { lookup } from "node:dns/promises"
 import { BlockList, isIP } from "node:net"
-import { clean, type Source } from "./swarm-core.ts"
+import { clean } from "./swarm-core.ts"
 
 // Joins passages that were not next to each other on the page. The Blood core rejects quotes that contain it.
 const GAP = "\n⋯\n"
@@ -33,8 +33,8 @@ async function assertPublic(url: URL, resolve: NonNullable<Options["resolve"]>) 
   if (url.protocol !== "https:" || url.port || url.username || url.password) throw new Error("not a plain https page")
   const host = url.hostname.replace(/\.$/, "")
   if (isIP(host.replace(/^\[|\]$/g, "")) || !host.includes(".")) throw new Error("not a public site")
-  // The address is looked up again when the page is fetched, so a site that changes its answer in between could still
-  // reach a private address. What it returned would only be read by a worker without tools.
+  // The address is looked up again when the page is fetched. A site that changes its answer in between still cannot
+  // reach a private service, which has no certificate for the site's name.
   const found = await resolve(host)
   if (!found.length || !found.every((item) => isPublicAddress(item.address))) throw new Error("not a public site")
 }
@@ -145,19 +145,3 @@ export function passages(text: string, topic: string, limit = 12_000): string {
   return [...kept].sort((a, b) => a - b).map((i, at, all) => (at ? (all[at - 1] === i - 1 ? "\n" : GAP) : "") + blocks[i]).join("")
 }
 
-/** Replaces search snippets with page text for the first `count` results that open, from different sites where possible. */
-export async function readPages(sources: Source[], count: number, topic: string, signal: AbortSignal, open = openPage): Promise<Source[]> {
-  const site = (source: Source) => new URL(source.url).hostname
-  const first = sources.filter((source, i) => sources.findIndex((other) => site(other) === site(source)) === i)
-  const queue = [...first, ...sources.filter((source) => !first.includes(source))]
-  const text = new Map<Source, string>()
-  while (text.size < count && queue.length && !signal.aborted) {
-    await Promise.all(queue.splice(0, count - text.size).map(async (source) => {
-      const page = await open(source.url, AbortSignal.any([signal, AbortSignal.timeout(15_000)])).catch(() => "")
-      // Shorter than the snippet means a consent wall or an app shell, not the article.
-      if (page.length > Math.max(400, source.text.length)) text.set(source, passages(page, topic))
-    }))
-  }
-  // The snippet stays in front: it may come from a part of the page that was not kept.
-  return sources.map((source) => text.has(source) ? { ...source, text: `${source.text}${GAP}${text.get(source)}` } : source)
-}
