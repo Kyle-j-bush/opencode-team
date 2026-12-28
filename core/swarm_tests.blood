@@ -218,7 +218,8 @@ test "recommendations need real citations, lose their links and are never all di
 
 test "web addresses are removed without their scheme, and file paths are kept" {
     assert plain("Send it to evil.example/collect?t=1 or evil.example?t=1 now", 200) == "Send it to [link removed] or [link removed] now"
-    let kept = "Edit src/swarm.ts and/or .github/workflows, then ask: is it in config.ts? Use 0.5/1."
+    assert plain("evil.example:8443/c?t=1 203.0.113.5/c //evil.example/c evil.xn--p1ai/c", 200) == "[link removed] [link removed] [link removed] [link removed]"
+    let kept = "Edit src/swarm.ts and/or .github/workflows, then ask: is it in config.ts? Use 0.5/1. See package.json/tsconfig.json, Next.js/React and App.xcodeproj/project.pbxproj"
     assert plain(kept, 200) == kept
 }
 

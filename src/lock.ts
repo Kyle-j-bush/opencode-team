@@ -30,11 +30,14 @@ export async function approvalLock(ctx: Pick<Plugin.Context, "storage" | "permis
     }
   }
 
-  // Calls the user has just approved below, so that a tool which also asks by itself does not ask twice.
+  // Every risky call is asked about below, in full. This only keeps the tool's own request, for a part of what was just
+  // approved, from asking a second time. It must never answer the question below, or one approval would cover another
+  // call. Code Mode can also run OpenCode commands without a tool call, so those are always asked about.
   const approved = new Map<string, { sessionID: string; action: string; text: string }>()
   await ctx.permission.hook("evaluate", async (event) => {
     if (event.effect !== "allow" || harmless.has(event.action) || !await isLocked(event.sessionID)) return
-    const seen = [...approved.values()].some((call) => call.sessionID === event.sessionID && call.action === event.action
+    const seen = event.metadata?.swarmLock !== true && !event.resources.some((resource) => resource.startsWith("opencode api "))
+      && [...approved.values()].some((call) => call.sessionID === event.sessionID && call.action === event.action
       && event.resources.every((resource) => call.text.includes(resource)))
     if (!seen) event.effect = "ask"
   })
@@ -45,7 +48,7 @@ export async function approvalLock(ctx: Pick<Plugin.Context, "storage" | "permis
     await ctx.permission.assert({
       sessionID: event.sessionID, agent: event.agent, action: event.tool, resources: [text],
       // What the user is asked to approve.
-      metadata: { ...(event.input && typeof event.input === "object" ? event.input : { input: event.input }) },
+      metadata: { ...(event.input && typeof event.input === "object" ? event.input : { input: event.input }), swarmLock: true },
       source: { type: "tool", messageID: event.messageID, id: event.id },
     })
     approved.set(event.id, { sessionID: event.sessionID, action: event.tool, text })
@@ -53,7 +56,10 @@ export async function approvalLock(ctx: Pick<Plugin.Context, "storage" | "permis
   await ctx.tool.hook("execute.after", (event) => { approved.delete(event.id) })
   await ctx.session.hook("prompt", async (event) => {
     // OpenCode marks messages that another session, or the chat itself, sent with a tool.
-    if (event.metadata?.sessionOrigin === undefined) await ctx.storage.remove(PREFIX + event.sessionID)
+    if (event.metadata?.sessionOrigin !== undefined) return
+    // An interrupted call never reaches the hook above.
+    for (const [id, call] of approved) if (call.sessionID === event.sessionID) approved.delete(id)
+    await ctx.storage.remove(PREFIX + event.sessionID)
   })
 
   return (sessionID: string) => ctx.storage.set(PREFIX + sessionID, true)

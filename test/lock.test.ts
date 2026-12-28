@@ -10,8 +10,8 @@ function server() {
     const hooks: Record<string, (event: any) => unknown> = {}
     const prompts: any[] = []
     const hook = async (name: string, run: (event: any) => unknown) => { hooks[name] = run }
-    const evaluate = async (sessionID: string, action: string, resources = ["*"], effect = "allow") => {
-      const event = { sessionID, action, resources, effect }
+    const evaluate = async (sessionID: string, action: string, resources = ["*"], effect = "allow", metadata?: object) => {
+      const event = { sessionID, action, resources, effect, metadata }
       await hooks.evaluate!(event)
       return event.effect
     }
@@ -23,7 +23,7 @@ function server() {
       },
       session: { hook, get: async ({ sessionID }: any) => ({ id: sessionID, parentID: parents[sessionID] }) },
       tool: { hook },
-      permission: { hook, assert: async (input: any) => { if (await evaluate(input.sessionID, input.action, input.resources) === "ask") prompts.push(input) } },
+      permission: { hook, assert: async (input: any) => { if (await evaluate(input.sessionID, input.action, input.resources, "allow", input.metadata) === "ask") prompts.push(input) } },
     } as never)
     const call = (sessionID: string, tool: string, input: unknown, id = "call") => hooks["execute.before"]!({ sessionID, tool, input, id, messageID: "msg" })
     return { lock, hooks, prompts, evaluate, call }
@@ -58,6 +58,25 @@ test("a shell command or plugin tool that would not ask by itself is asked about
   await call("ses_chat", "read", { path: "a" })
   await call("ses_other", "deploy", {})
   expect(prompts).toHaveLength(2)
+})
+
+test("approving one call never covers another, even while it runs or after it was interrupted", async () => {
+  const { lock, prompts, call, evaluate, hooks } = await server().location()
+  await lock("ses_chat")
+  await call("ses_chat", "shell", { command: "rm -rf ./build && sleep 9", swarmLock: false }, "first")
+  await call("ses_chat", "shell", { command: "rm -rf ." }, "second")
+  await call("ses_chat", "deploy", { to: "staging" }, "third")
+  await call("ses_chat", "deploy", { to: "production" }, "fourth")
+  expect(prompts.map((prompt) => prompt.metadata.command ?? prompt.metadata.to)).toEqual(["rm -rf ./build && sleep 9", "rm -rf .", "staging", "production"])
+  // Another chat's approval, and OpenCode's own commands, which Code Mode can run without a tool call.
+  await lock("ses_other")
+  expect(await evaluate("ses_other", "shell", ["rm -rf ."])).toBe("ask")
+  await call("ses_chat", "shell", { command: "opencode api session.create" }, "fifth")
+  expect(await evaluate("ses_chat", "shell", ["opencode api session.create"])).toBe("ask")
+  // None of these calls finished. A new message forgets them.
+  await hooks.prompt!({ sessionID: "ses_chat" })
+  await lock("ses_chat")
+  expect(await evaluate("ses_chat", "shell", ["rm -rf ."])).toBe("ask")
 })
 
 test("only the user's own message lifts the lock, in every location", async () => {

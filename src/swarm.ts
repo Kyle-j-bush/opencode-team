@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, relative, resolve, sep } from "node:path"
 import { approvalLock } from "./lock.ts"
 import { openPage, readPages } from "./pages.ts"
 import { createSearcher, rateLimited, type Ask } from "./search.ts"
@@ -21,7 +21,7 @@ const adviserPermissions = [
   ...fileTools.map((action) => ({ action, resource: "*", effect: "allow" as const })),
   ...secrets.map((resource) => ({ action: "read", resource, effect: "deny" as const })),
 ]
-const isSecret = (path: string) => secrets.some((glob) => new Bun.Glob(glob).match(path.toLowerCase().split("/").at(-1)!))
+const redirectKey = `swarm-redirect-${crypto.randomUUID()}`
 export const isSwarmAgent = (agent?: string) => agent === ROOT || agent === WORKER || agent === ADVISER
 const planSystem = [
   "Plan web searches for the user's research question.",
@@ -96,6 +96,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
   const location = { directory: ctx.location.directory }
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode", "research-swarm")
   const steps = new Map<string, Step>()
+  // Folder names count too, but only inside the project: a project may itself live in a folder called "secret".
+  const isSecret = (path: string) => relative(location.directory, resolve(location.directory, path)).toLowerCase().split(sep)
+    .some((part) => secrets.some((glob) => new Bun.Glob(glob).match(part)))
   const lock = await approvalLock(ctx)
   const shutdown = new AbortController()
   let running: { owner: string; stop: AbortController; done?: Promise<void> } | undefined
@@ -132,6 +135,10 @@ export async function registerSwarm(ctx: Plugin.Context) {
     event.result = { output, content: output.map((match) => `${match.entry.path}:${match.line}: ${match.text}`).join("\n") || "No matches found" }
   })
   await ctx.permission.hook("evaluate", (event) => {
+    // Redirects follow the user's rules without asking: the page's time limit would run out first. The key is random so
+    // that no tool input can pass for one.
+    const redirect = event.metadata?.[redirectKey]
+    if (redirect && event.effect === "ask") event.effect = redirect === "same site" ? "allow" : "deny"
     if (!isSwarmAgent(event.agent) && !steps.has(event.sessionID)) return
     const secret = event.action === "read" && event.resources.some(isSecret)
     if (secret || !steps.get(event.sessionID)?.files || !fileTools.includes(event.action)) event.effect = "deny"
@@ -215,7 +222,8 @@ export async function registerSwarm(ctx: Plugin.Context) {
   // Under an "ask" policy this shows the exact queries or pages before any are sent.
   const allowed = async (sessionID: SessionID, action: "websearch" | "webfetch", resources: string[], signal: AbortSignal) => {
     if (signal.aborted) return false
-    const save = action === "webfetch" ? [...new Set(resources.flatMap((url) => [new URL(url).origin, `${new URL(url).origin}/*`]))] : resources
+    const origins = [...new Set(resources.map((url) => action === "webfetch" ? new URL(url).origin : ""))].filter((origin) => !origin.includes("*"))
+    const save = action === "webfetch" ? origins.flatMap((origin) => [origin, `${origin}/*`]) : resources
     const asked = ctx.permission.assert({ sessionID, action, resources, save }).then(() => true, () => false)
     const stopped = new Promise<boolean>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true }))
     return await Promise.race([asked, stopped]) && !signal.aborted
@@ -366,7 +374,9 @@ export async function registerSwarm(ctx: Plugin.Context) {
               // One refusal covers the run; the search excerpts are still used.
               if (readable) readable = await allowed(sessionID, "webfetch", sources.map((source) => source.url), AbortSignal.any([deadline, AbortSignal.timeout(120_000)]))
               if (readable) sources = await readPages(sources, mode.pages, topic, deadline, (url, signal) =>
-                openPage(url, signal, { check: (next) => allowed(sessionID, "webfetch", [next], signal) }))
+                openPage(url, signal, { check: (next, sameSite) => ctx.permission.assert({
+                  sessionID, action: "webfetch", resources: [next], metadata: { [redirectKey]: sameSite ? "same site" : "other site" },
+                }).then(() => true, () => false) }))
               const { text } = await blood<{ text: string }>({ op: "prompt", question, lane: lane.name, needs: lane.needs, sources })
               return { sources, ...await think(parent.id, lane.name, { mode, model: settings.model, system: workerSystem, input: text }, deadline) }
             })

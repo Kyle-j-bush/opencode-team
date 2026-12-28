@@ -21,11 +21,13 @@ export function isPublicAddress(address: string) {
 }
 
 type Options = {
-  /** Asked before following a redirect to another site. */
-  check?: (url: string) => Promise<boolean>
+  /** Asked before following a redirect. Adding or removing "www." stays on the same site. */
+  check?: (url: string, sameSite: boolean) => Promise<boolean>
   get?: (url: URL, init: RequestInit) => Promise<Response>
   resolve?: (host: string) => Promise<{ address: string }[]>
 }
+
+const siteOf = (url: URL) => url.host.replace(/^www\./, "")
 
 async function assertPublic(url: URL, resolve: NonNullable<Options["resolve"]>) {
   if (url.protocol !== "https:" || url.port || url.username || url.password) throw new Error("not a plain https page")
@@ -52,7 +54,7 @@ export async function openPage(address: string, signal: AbortSignal, options: Op
     if (next) {
       await response.body?.cancel()
       const target = new URL(next, url)
-      if (check && target.host !== url.host && !await check(target.href)) throw new Error("not allowed")
+      if (check && !await check(target.href, siteOf(target) === siteOf(url))) throw new Error("not allowed")
       url = target
       continue
     }
@@ -81,7 +83,20 @@ const decode = (text: string) => text.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|
   return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " "
 })
 
-const invisible = /display:none|visibility:(?:hidden|collapse)|(?:opacity|font-size|max-height):0*\.?0+(?:[a-z%]*)(?:;|!|$)|(?:left|right|top|bottom|text-indent):-\d{3,}/i
+const invisible = /display:none|visibility:(?:hidden|collapse)|(?:opacity|font-size|max-height):(?:0+(?:\.0*)?|\.0+)[a-z%]*(?:;|!|$)|(?<![a-z-])(?:left|right|top|bottom|text-indent):-\d{3,}/i
+
+// A plain scan, because a hostile page can make a pattern for comments take minutes.
+function withoutComments(style: string) {
+  let kept = ""
+  for (let at = 0; ;) {
+    const open = style.indexOf("/*", at)
+    if (open < 0) return kept + style.slice(at)
+    kept += style.slice(at, open)
+    const close = style.indexOf("*/", open + 2)
+    if (close < 0) return kept
+    at = close + 2
+  }
+}
 
 /**
  * Roughly what a reader would see. Scripts, menus and text hidden by an attribute or inline style are dropped, since that
@@ -91,7 +106,7 @@ export function htmlText(html: string): string {
   const visible = new HTMLRewriter()
     .on("script,style,noscript,template,svg,iframe,object,nav,footer,aside,form,select,[hidden]", { element: (element) => { element.remove() } })
     .on("[style]", { element: (element) => {
-      const style = decode((element.getAttribute("style") ?? "").slice(0, 2_000)).replace(/\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/|\s+/g, "")
+      const style = withoutComments(decode(element.getAttribute("style") ?? "")).replace(/\s+/g, "")
       if (invisible.test(style)) element.remove()
     } })
     .on("[aria-hidden]", { element: (element) => { if (element.getAttribute("aria-hidden")?.trim().toLowerCase() === "true") element.remove() } })
