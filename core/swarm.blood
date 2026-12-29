@@ -1,32 +1,19 @@
 namespace swarm
 
 @derive(std.Json)
-priv struct Source {
-    url: str
-    title: str
-    text: str
-}
-
-@derive(std.Json)
-priv struct Quote {
-    source: u64
-    quote: str
-}
-
-@derive(std.Json)
 priv struct Scouting {
     kind: str = ""
     brief: Vec<str> = []
     folder: str = ""
 }
 
-// What one researcher searched for, saw and saved. A quote's source is an index into sources.
+// What one researcher searched for, the pages that came up and what it wrote.
 @derive(std.Json)
 priv struct Finding {
     lane: str
     searches: Vec<str> = []
-    sources: Vec<Source> = []
-    quotes: Vec<Quote> = []
+    sources: Vec<str> = []
+    report: str = ""
     status: str = ""
 }
 
@@ -41,19 +28,8 @@ priv struct Request {
 }
 
 @derive(std.Json)
-priv struct Excerpt {
-    source: u64
-    topic: str
-    quote: str
-}
-
-@derive(std.Json)
 priv struct Report {
     text: str
-    citations: u64
-    pages: u64
-    sites: u64
-    evidence: Vec<Excerpt>
 }
 
 @derive(std.Json)
@@ -127,57 +103,6 @@ priv fn characters(text: str) -> u64 {
     count
 }
 
-priv struct Cited {
-    topic: str
-    title: str
-    url: str
-    quote: str
-}
-
-priv struct Researcher {
-    name: str
-    searches: Vec<str>
-    fresh: u64
-    status: str
-}
-
-priv struct Evidence {
-    cited: Vec<Cited>
-    researchers: Vec<Researcher>
-    pages: u64
-    sites: u64
-}
-
-// Checks every quote against its source. Each distinct excerpt is kept once, and each page counts as one source.
-priv fn weigh(findings: Vec<Finding>) -> Evidence {
-    let cited: Vec<Cited> = []
-    let researchers: Vec<Researcher> = []
-    let pages: Set<str> = Set.new()
-    let quotes: Set<str> = Set.new()
-    let sites: Set<str> = Set.new()
-    for finding in findings {
-        let fresh: u64 = 0
-        for item in finding.quotes {
-            if fresh == 12 { break }
-            let .Some(source) = finding.sources.get_view(item.source) else { continue }
-            let quote = item.quote.trim()
-            // "⋯" joins separate passages of a page, so a quote across it never appeared on the page.
-            if quote.len() < 24 || characters(quote) > 500 || quote.contains("⋯") || !source.text.contains(quote) { continue }
-            if quotes.contains(quote) { continue }
-            let _ = sites.insert(site_of(source.url))
-            let _ = pages.insert(page_key(source.url))
-            let _ = quotes.insert(quote.clone())
-            cited.push(Cited {
-                topic: finding.lane.clone(), title: source.title.clone(), url: source.url.clone(), quote: quote.clone(),
-            })
-            fresh += 1
-        }
-        let status = if finding.status == "ok" { "" } else { finding.status.clone() }
-        researchers.push(Researcher { name: finding.lane.clone(), searches: finding.searches.clone(), fresh, status: move status })
-    }
-    Evidence { cited: move cited, researchers: move researchers, pages: pages.len(), sites: sites.len() }
-}
-
 // The same page over http, with www, or with a trailing slash is one source. The adapter strips tracking parameters.
 priv fn page_key(url: str) -> str {
     let key = url.clone()
@@ -189,7 +114,6 @@ priv fn page_key(url: str) -> str {
 }
 
 priv fn make_report(question: str, findings: Vec<Finding>, notes: str, cancelled: bool) -> Report {
-    let evidence = weigh(findings)
     let report = "RESEARCH SWARM\n\nQuestion: $question\n"
     if cancelled {
         report.push("Run cancelled. Only completed research is included.\n")
@@ -197,40 +121,39 @@ priv fn make_report(question: str, findings: Vec<Finding>, notes: str, cancelled
     if !notes.trim().is_empty() {
         report.push("\nWHAT THE LEAD RESEARCHER CONCLUDED (not checked)\n\n${notes.trim()}\n")
     }
-    report.push("\nRESEARCHERS\n")
-    for researcher in evidence.researchers {
-        let status = if researcher.status.is_empty() { "" } else { " (${researcher.status})" }
-        report.push("- ${researcher.name}: ${researcher.fresh} excerpt(s)$status\n")
-        for query in researcher.searches {
+    report.push("\nRESEARCHERS (not checked)\n")
+    for finding in findings {
+        let status = if finding.status == "ok" { "" } else { " (${finding.status})" }
+        report.push("\n## ${finding.lane}$status\n")
+        for query in finding.searches {
             report.push("    searched: $query\n")
         }
+        for url in finding.sources {
+            report.push("    came up: $url\n")
+        }
+        if !finding.report.trim().is_empty() {
+            report.push("\n${finding.report.trim()}\n")
+        }
     }
-    report.push("\nEVIDENCE\nThese are exact excerpts from pages and search results. An excerpt does not establish that its claim is true.\n\n")
-    let excerpts: Vec<Excerpt> = []
-    for item in evidence.cited {
-        let number = excerpts.len() + 1
-        let indented = item.quote.replace("\n", "\n    ")
-        report.push("[$number] [${item.topic}] ${item.title}\n    ${item.url}\n    $indented\n\n")
-        excerpts.push(Excerpt { source: number, topic: item.topic.clone(), quote: item.quote.clone() })
-    }
-    if excerpts.is_empty() {
-        report.push("No verifiable quotes were returned.\n")
-    }
-    Report { text: move report, citations: excerpts.len(), pages: evidence.pages, sites: evidence.sites, evidence: move excerpts }
+    Report { text: move report }
 }
 
 // The answer as it will appear in the chat: its lines kept, its links removed and its length bounded.
 priv fn make_answer(answer: str, findings: Vec<Finding>) -> Answer {
     let text = ""
     for line in answer.trim().split("\n") {
-        if text.len() > 12_000 { break }
+        if text.len() > 24_000 { break }
         text.push(plain(line, 1_500))
         text.push("\n")
     }
     let sites: Vec<str> = []
-    for item in weigh(findings).cited {
-        let site = site_of(item.url)
-        if sites.len() < 12 && !sites.contains(site) { sites.push(move site) }
+    // Each researcher's first result, then each one's second, so that no single researcher fills the list.
+    for rank in 0..100 {
+        for finding in findings {
+            let .Some(url) = finding.sources.get_cloned(rank) else { continue }
+            let site = site_of(url)
+            if sites.len() < 12 && !sites.contains(site) { sites.push(move site) }
+        }
     }
     Answer { text: text.trim(), sites: move sites }
 }

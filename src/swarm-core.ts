@@ -1,10 +1,10 @@
 export type Source = { url: string; title: string; text: string }
-/** What one researcher searched for, saw and saved. `source` is an index into `sources`. */
+/** What one researcher searched for, the addresses that came up and what it wrote. */
 export type Finding = {
   lane: string
   searches: string[]
-  sources: Source[]
-  quotes: { source: number; quote: string }[]
+  sources: string[]
+  report: string
   status: string
 }
 
@@ -45,45 +45,13 @@ export function cleanJson(answer: string): string {
 
 const tracking = /^(?:utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|yclid|ttclid|twclid|igshid|srsltid|mc_[ce]id|_hs(?:enc|mi))$/i
 
-/** The one form of a page's address, so that a quote finds the page it came from. */
+/** The one form of a page's address, so that one page is not counted twice. */
 export function sourceKey(address: string): string | undefined {
   const url = URL.parse(address)
   if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) return
   url.hash = ""
   for (const name of [...url.searchParams.keys()]) if (tracking.test(name)) url.searchParams.delete(name)
   return url.href.length > 2_000 ? undefined : url.href
-}
-
-// What a model may change when it copies: layout, markup marks and the shape of punctuation. Never a word.
-function loose(text: string) {
-  let out = ""
-  const at: number[] = []
-  for (let i = 0; i < text.length; i++) {
-    let char = text[i]!
-    if (char === "*" || char === "`") continue
-    // A list marker at the start of a line.
-    if ((char === "-" || char === "•") && /(?:^|\n)[^\S\n]*$/.test(text.slice(Math.max(0, i - 20), i)) && /\s/.test(text[i + 1] ?? "")) continue
-    if (/\s/.test(char)) char = " "
-    else if ("‘’".includes(char)) char = "'"
-    else if ("“”".includes(char)) char = '"'
-    else if ("–—".includes(char)) char = "-"
-    if (char === " " && (!out || out.endsWith(" "))) continue
-    out += char
-    at.push(i)
-  }
-  return { out, at }
-}
-
-/** The passage of `text` that a quote was copied from, in the text's own characters. */
-export function findQuote(text: string, quote: string): string | undefined {
-  const wanted = loose(quote).out.trim()
-  if (!wanted) return
-  const { out, at } = loose(text)
-  const start = out.indexOf(wanted)
-  if (start < 0) return
-  const found = text.slice(at[start], at[start + wanted.length - 1]! + 1)
-  // "⋯" joins separate passages, so a quote across it never appeared on the page.
-  return found.includes("⋯") ? undefined : found
 }
 
 export function sourcesFrom(hits: readonly { url: string; title?: string; content?: string }[]): Source[] {
@@ -99,7 +67,7 @@ export function sourcesFrom(hits: readonly { url: string; title?: string; conten
   return [...sources.values()]
 }
 
-/** Addresses without text, for a search that writes its own summary: nothing in it can be quoted as a page's words. */
+/** Addresses without text, for a search that writes its own summary instead of giving each page's words. */
 export function linksFrom(hits: readonly { url: string; title?: string }[]): { url: string; title: string }[] {
   const links = new Map<string, { url: string; title: string }>()
   for (const hit of hits) {

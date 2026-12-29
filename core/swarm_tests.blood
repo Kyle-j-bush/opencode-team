@@ -1,62 +1,26 @@
 namespace swarm
 
-priv fn found(name: str, url: str, text: str) -> Finding {
-    Finding {
-        lane: name.clone(), searches: ["$name search"], status: "ok", quotes: [Quote { source: 0, quote: text.clone() }],
-        sources: [Source { url: url.clone(), title: "Page", text: text.clone() }],
-    }
+priv fn found(name: str, urls: Vec<str>) -> Finding {
+    Finding { lane: name.clone(), searches: ["$name search"], sources: urls.clone(), report: "$name found something.", status: "ok" }
 }
 
-test "report drops invented quotes, keeps distinct excerpts and counts each page once" {
-    let real = "The trial ended before the published deadline."
-    let other = "A different excerpt taken from the very same page."
-    let invented = Finding {
-        lane: "Invented", status: "out of time",
-        quotes: [Quote { source: 0, quote: "This quote does not exist in the evidence." }, Quote { source: 9, quote: real.clone() }],
-        sources: [Source { url: "https://example.org/x", title: "Page", text: real.clone() }],
-    }
-    let findings: Vec<Finding> = [
-        invented,
-        found("Records", "https://www.example.org/report/", real),
-        found("Same page", "http://example.org/report", other),
-        found("Mirror", "https://mirror.example/copy", real),
-        found("Same site", "https://example.org/second", "A third excerpt from another page of that site."),
-    ]
+test "the report holds what each researcher searched, saw and wrote" {
+    let stopped = Finding { lane: "Stopped", status: "out of time", searches: ["a query"] }
+    let findings: Vec<Finding> = [found("Records", ["https://example.org/report"]), stopped]
     let report = make_report("What happened?", findings, "It ended early.", false)
-    assert report.citations == 3
-    assert report.pages == 2
-    assert report.sites == 1
-    assert !report.text.contains("does not exist")
-    assert report.text.contains("- Invented: 0 excerpt(s) (out of time)")
-    assert report.text.contains("- Mirror: 0 excerpt(s)")
-    assert report.text.contains("searched: Records search")
+    assert report.text.contains("## Records\n    searched: Records search\n    came up: https://example.org/report\n\nRecords found something.")
+    assert report.text.contains("## Stopped (out of time)\n    searched: a query")
     assert report.text.contains("WHAT THE LEAD RESEARCHER CONCLUDED (not checked)\n\nIt ended early.")
 }
 
-test "limits count characters, and a quote may not join two separate passages" {
-    let kana = ""
-    for _ in 0..205 { kana.push("あ") }
-    let joined = "The first passage of the page.\n⋯\nThe second passage of the page."
-    let findings: Vec<Finding> = [found("Japanese", "https://a.example/", kana), found("Joined", "https://b.example/", joined)]
-    assert make_report("Q", findings, "", false).citations == 1
-}
-
-test "one researcher gives at most twelve excerpts" {
-    let text = ""
-    let quotes: Vec<Quote> = []
-    for i in 0..20 {
-        text.push("This is sentence number $i of a long page. ")
-        quotes.push(Quote { source: 0, quote: "This is sentence number $i of a long page." })
-    }
-    let findings: Vec<Finding> = [Finding { lane: "T", quotes, sources: [Source { url: "https://a.example/", title: "Page", text }] }]
-    assert make_report("Q", findings, "", false).citations == 12
-}
-
-test "the answer keeps its lines, loses its links and names its sources" {
-    let findings: Vec<Finding> = [found("T", "https://www.a.example/x", "The first real excerpt from a page.")]
+test "the answer keeps its lines, loses its links and takes sites from every researcher" {
+    let findings: Vec<Finding> = [
+        found("A", ["https://www.a.example/x", "https://c.example/"]),
+        found("B", ["http://a.example/y", "https://b.example/"]),
+    ]
     let answer = make_answer("Yes.\nSee https://evil.example/c now\n[x]: //evil.example/y", findings)
     assert answer.text == "Yes.\nSee [link removed] now\n[x]: [link removed]"
-    assert answer.sites == ["a.example"]
+    assert answer.sites == ["a.example", "c.example", "b.example"]
 }
 
 test "links are removed, and names with dots and slashes are kept" {
