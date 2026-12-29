@@ -15,6 +15,7 @@ The tracking is written in [Blood](https://github.com/anomalyco/blood). TypeScri
 | **`team` tool** | Lists workers: area, how full, which known files changed |
 | **Scoreboard** | One line per task in `.plan/scoreboard.jsonl`: turns, tokens, context, time |
 | **Research swarm** | `/swarm <question>` researches a question on the web and answers it in the chat |
+| **Exploration swarm** | `/swarm-explore <question>` splits a codebase between agents and answers from the code |
 
 ## Research swarm
 
@@ -86,6 +87,19 @@ Searches honor the chat's `websearch` permission; if it is set to ask, you see e
 ### Rate limits
 
 Without a connected account, search providers allow only a small anonymous quota. Connect one with `/connect`, or use several. A provider that refuses is rested while the others carry on. If all of them refuse, each search waits until the rest is over, about 60 seconds, and tries once more, then the researchers stop searching and write up what they have.
+
+## Exploration swarm
+
+Run `/swarm-explore <question>` in a project folder. Without a question it explains the project and what looks risky.
+
+1. **Count.** The plugin lists the project's source files and their sizes. Under 8,000 lines, one agent reads it and answers.
+2. **Map.** Otherwise the `adviser` model divides the code by what works together, one area for about every 12,000 lines. It is told if part of the project is in no area.
+3. **Explore.** One `model` agent reads each area and reports how it works, what it connects to, what looks fragile and what it did not read.
+4. **Check the joins.** The `adviser` model checks the reports against the code, above all where areas meet, and answers.
+
+The agents only have `read`, `glob` and `grep` inside the project, with the same files left out as for `/swarm`, and no web. `/swarm-stop` stops it.
+
+**Is it worth it?** Measured once, on 92,000 lines with two questions, against one agent using the `adviser` model: it took 5 minutes instead of 2 and about 2.7 times the tokens. Judges that did not know which answer was which preferred it all four times. It covered more (9 against 7 out of 10) but was no more accurate. That is a small sample, judged by a model.
 
 ## Layout
 

@@ -3,7 +3,7 @@ import type { Plugin } from "@opencode/plugin"
 // Actions that only look at local files or talk to the user.
 // The swarm's tools only work in its own researchers, which ask before they search or fetch.
 const harmless = new Set(["read", "glob", "grep", "list", "todowrite", "question", "skill", "execute", "team", "external_directory",
-  "swarm", "swarm_search", "swarm_research", "swarm_ask", "swarm_brief"])
+  "swarm", "swarm_search", "swarm_research", "swarm_ask", "swarm_brief", "swarm_split"])
 // Tools that always ask for permission themselves. `shell` is not one: it runs a plain `cd` without asking, even with a
 // redirect that empties a file.
 const asks = new Set([...harmless, "edit", "write", "patch", "webfetch", "websearch", "subagent"])
